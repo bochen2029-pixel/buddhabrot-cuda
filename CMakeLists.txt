@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.27)
 
-# RTX 40-series (Ada Lovelace) = compute_89; RTX 50-series (Blackwell) = compute_90
+# RTX 40-series (Ada Lovelace) = compute_89.
+# RTX 50-series (Blackwell consumer, e.g. RTX 5090/5080) = compute_120.
+# Hopper datacenter = compute_90 (kept for completeness; consumer RTX 50 is NOT 90).
 # Set BEFORE project() so CMake's CUDA detection uses these.
+# Requires CUDA Toolkit 12.9+ for sm_120 (CUDA 13.x recommended).
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 89 90 CACHE STRING "")
+    set(CMAKE_CUDA_ARCHITECTURES 89 90 120 CACHE STRING "")
 endif()
 
 project(buddhabrot

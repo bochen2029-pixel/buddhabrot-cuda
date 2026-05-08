@@ -86,7 +86,15 @@ On RTX 4070 Ti SUPER, Windows 11:
 
 ## Build from source
 
-Requires CUDA Toolkit 12.x or 13.x, Visual Studio 2022 (Community is fine), and an NVIDIA driver that supports compute_89 (Ada) or compute_90 (Blackwell).
+Requires Visual Studio 2022 (Community is fine), and an NVIDIA driver that supports your GPU's compute capability.
+
+| GPU family | SM target | CUDA Toolkit needed |
+|---|---|---|
+| RTX 40-series (Ada Lovelace) | sm_89 | 12.x or 13.x |
+| RTX 50-series (Blackwell consumer: 5090/5080/5070) | sm_120 | 12.9+ (13.x recommended) |
+| Hopper datacenter (H100/H200) | sm_90 | 12.x or 13.x |
+
+The shipped `dist/buddhabrot.exe` is fat-binary built with all three SMs embedded — it picks the right one at launch. PTX is also embedded for forward-compatibility (future GPU archs will JIT from PTX with a small first-launch delay).
 
 ```
 cd C:\Buddhabrot_CUDA
