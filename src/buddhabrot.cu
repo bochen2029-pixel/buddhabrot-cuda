@@ -1,0 +1,270 @@
+// Buddhabrot CUDA kernels — matches TheCymaera/buddhabrot reference algorithm.
+//
+// Key contract (per-orbit-STEP channel writes, NOT per-orbit):
+//   For each escaping orbit, replay the orbit. At iteration step i (0..et-1):
+//     if i <= max_iter_R, increment R channel at this pixel
+//     if i <= max_iter_G, increment G channel
+//     if i <= max_iter_B, increment B channel
+// This makes:
+//   R = histogram of pixel visits over the *first 1000* steps of all orbits
+//   G = ditto over first 100 steps
+//   B = ditto over first 10 steps
+// The natural nebulabrot color emerges: hot core (visited by all stages) is white,
+// long-orbit filaments are red-only, brief-traversal regions skew blue.
+//
+// Sample c uniformly in a DISK of radius 2.5 around the origin (not a rectangle),
+// with sqrt-of-u radial distribution to get true area-uniform.
+//
+// Bailout |z|² > 16 (radius=4), not 256.
+
+#include "buddhabrot.cuh"
+
+#include <cuda_runtime.h>
+#include <cstdio>
+
+namespace {
+
+// histogram layout: row-major, 4 u32 per pixel (R, G, B, _) — stride 4 so the
+// buffer can be uploaded directly as a GL_RGBA32UI texture. The 4th slot per
+// pixel is unused. Max-tracking slots live at the tail: `W*H*4 + {0,1,2}`.
+//   index(x, y, ch) = (y * W + x) * 4 + ch          (ch in 0..2)
+//   max_index(ch)   = W * H * 4 + ch                (ch in 0..2)
+
+cudaEvent_t g_t0 = nullptr;
+cudaEvent_t g_t1 = nullptr;
+double      g_last_ms = 0.0;
+
+inline void ensure_events() {
+    if (!g_t0) cudaEventCreate(&g_t0);
+    if (!g_t1) cudaEventCreate(&g_t1);
+}
+
+#define CK(call) do {                                                    \
+    cudaError_t e = (call);                                              \
+    if (e != cudaSuccess) {                                              \
+        std::fprintf(stderr, "CUDA error %s at %s:%d: %s\n",             \
+                     #call, __FILE__, __LINE__, cudaGetErrorString(e));  \
+    }                                                                    \
+} while (0)
+
+__device__ __forceinline__ uint32_t pcg_hash(uint32_t input) {
+    uint32_t state = input * 747796405u + 2891336453u;
+    uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+__device__ __forceinline__ uint32_t xorshift32(uint32_t& s) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+__device__ __forceinline__ float u01(uint32_t& s) {
+    return (float)xorshift32(s) * (1.0f / 4294967296.0f);
+}
+
+// Sample a point inside a disk centred on `center` with radius `radius`.
+// `uniform_area` = true gives area-uniform (sqrt of radial u). Otherwise concentrated.
+__device__ __forceinline__ float2 sample_disk(uint32_t& s, float cx, float cy, float radius, bool uniform_area) {
+    float u1 = u01(s);
+    float u2 = u01(s);
+    if (uniform_area) u2 = sqrtf(u2);
+    float theta = 6.28318530718f * u1;
+    float r = radius * u2;
+    return make_float2(cx + cosf(theta) * r, cy + sinf(theta) * r);
+}
+
+// Apply the view transform. Mirrors compute.wgsl `world_to_pixel`:
+//   1. Subtract view_center.
+//   2. Rotate by -rotation.
+//   3. Normalise into [0, 1] using y-span and aspect ratio.
+//   4. Scale to integer pixel.
+__device__ __forceinline__ int2 world_to_pixel(
+    float wx, float wy,
+    float view_cx, float view_cy,
+    float cos_neg_rot, float sin_neg_rot,
+    float view_y_span, float view_aspect_ratio,
+    int W, int H
+) {
+    float ox = wx - view_cx;
+    float oy = wy - view_cy;
+    float rx = cos_neg_rot * ox - sin_neg_rot * oy;
+    float ry = sin_neg_rot * ox + cos_neg_rot * oy;
+    float half_w = view_y_span * 0.5f * view_aspect_ratio;
+    float half_h = view_y_span * 0.5f;
+    float nx = (rx + half_w) / (2.0f * half_w);
+    float ny = (ry + half_h) / (2.0f * half_h);
+    int px = (int)floorf(nx * (float)W);
+    int py = (int)floorf(ny * (float)H);
+    return make_int2(px, py);
+}
+
+__device__ __forceinline__ int count_iterations(
+    float cx, float cy, int max_iterations, float escape_radius_sq
+) {
+    float zx = 0.0f, zy = 0.0f;
+    int it = 0;
+    while (it < max_iterations) {
+        float zx2 = zx * zx;
+        float zy2 = zy * zy;
+        float new_zx = zx2 - zy2 + cx;
+        zy = 2.0f * zx * zy + cy;
+        zx = new_zx;
+        it++;
+        if (zx * zx + zy * zy > escape_radius_sq) break;
+    }
+    return it;
+}
+
+__device__ __forceinline__ void increment_pixel_channel(
+    unsigned int* hist, int W, int H, int px, int py, int channel
+) {
+    if (px < 0 || py < 0 || px >= W || py >= H) return;
+    int pixels = W * H;
+    int index = (py * W + px) * 4 + channel;          // stride 4 for RGBA32UI
+    unsigned int new_value = atomicAdd(&hist[index], 1u) + 1u;
+    int max_index = pixels * 4 + channel;             // max-slots after the pixel array
+    atomicMax(&hist[max_index], new_value);
+}
+
+__device__ __forceinline__ void accumulate_orbit(
+    float cx, float cy, int iterations,
+    int max_iter_r, int max_iter_g, int max_iter_b,
+    unsigned int* hist, int W, int H,
+    float view_cx, float view_cy,
+    float cos_neg_rot, float sin_neg_rot,
+    float view_y_span, float view_aspect_ratio,
+    float escape_radius_sq
+) {
+    float zx = 0.0f, zy = 0.0f;
+    for (int i = 0; i < iterations; i++) {
+        float zx2 = zx * zx;
+        float zy2 = zy * zy;
+        float new_zx = zx2 - zy2 + cx;
+        zy = 2.0f * zx * zy + cy;
+        zx = new_zx;
+        // Don't bailout-check here — the orbit may overshoot the escape radius
+        // briefly and still be on the visible image. We've already determined
+        // it eventually escapes (via count_iterations); replay the path verbatim.
+        int2 px = world_to_pixel(zx, zy, view_cx, view_cy, cos_neg_rot, sin_neg_rot,
+                                 view_y_span, view_aspect_ratio, W, H);
+        if (i <= max_iter_r) increment_pixel_channel(hist, W, H, px.x, px.y, 0);
+        if (i <= max_iter_g) increment_pixel_channel(hist, W, H, px.x, px.y, 1);
+        if (i <= max_iter_b) increment_pixel_channel(hist, W, H, px.x, px.y, 2);
+    }
+}
+
+__global__ void k_sample(
+    unsigned int* hist, int W, int H,
+    int samples_per_thread, uint32_t seed,
+    int max_iter_r, int max_iter_g, int max_iter_b,
+    float sample_cx, float sample_cy, float sample_radius, int uniform_area_int,
+    float view_cx, float view_cy,
+    float cos_neg_rot, float sin_neg_rot,
+    float view_y_span, float view_aspect_ratio,
+    float escape_radius_sq,
+    int anti_int
+) {
+    uint32_t state = seed + (blockIdx.x * blockDim.x + threadIdx.x) * 747796405u + 1u;
+    state = pcg_hash(state);
+    if (state == 0u) state = 1u;
+
+    int max_iter = max_iter_r;
+    if (max_iter_g > max_iter) max_iter = max_iter_g;
+    if (max_iter_b > max_iter) max_iter = max_iter_b;
+    bool uniform_area = (uniform_area_int != 0);
+    bool anti = (anti_int != 0);
+
+    for (int s = 0; s < samples_per_thread; s++) {
+        float2 c = sample_disk(state, sample_cx, sample_cy, sample_radius, uniform_area);
+        int it = count_iterations(c.x, c.y, max_iter, escape_radius_sq);
+        bool inside = (it >= max_iter);
+        if (inside != anti) continue;
+        accumulate_orbit(c.x, c.y, it, max_iter_r, max_iter_g, max_iter_b,
+                         hist, W, H, view_cx, view_cy, cos_neg_rot, sin_neg_rot,
+                         view_y_span, view_aspect_ratio, escape_radius_sq);
+    }
+}
+
+}  // namespace
+
+namespace buddhabrot {
+
+unsigned int* alloc_hist(int width, int height) {
+    // 4 u32 per pixel + 3 u32 max-slots tail (one extra at end for alignment).
+    size_t element_count = (size_t)width * height * 4 + 4;
+    unsigned int* p = nullptr;
+    CK(cudaMalloc(&p, sizeof(unsigned int) * element_count));
+    CK(cudaMemset(p, 0, sizeof(unsigned int) * element_count));
+    return p;
+}
+
+void free_hist(unsigned int* d_hist) {
+    if (d_hist) cudaFree(d_hist);
+}
+
+void zero_hist(unsigned int* d_hist, int width, int height) {
+    if (!d_hist) return;
+    size_t element_count = (size_t)width * height * 4 + 4;
+    cudaMemset(d_hist, 0, sizeof(unsigned int) * element_count);
+}
+
+void launch_uniform(const LaunchParams& p) {
+    ensure_events();
+    cudaEventRecord(g_t0);
+    // Convert "scale" (vertical half-extent in real-axis units) → view_y_span.
+    // Reference uses span (full height) = 4 by default. Our app's `scale` is
+    // the half-extent so view_y_span = 2 * scale.
+    const float view_y_span = (float)(2.0 * p.scale);
+    const float aspect = (float)p.width / (float)p.height;
+    // Buddha-canonical orientation: rotation = π/2.
+    const float rot = 1.5707963267948966f;
+    const float cos_nr = cosf(-rot);
+    const float sin_nr = sinf(-rot);
+    // Reference defaults: sample disk radius=2.5 centred at origin, uniform-area.
+    const float sample_cx = 0.0f, sample_cy = 0.0f, sample_radius = 2.5f;
+    const int   uniform_area = 1;
+    const float bailout_radius_sq = 16.0f;
+    const int   anti = 0;
+
+    int total_threads = p.blocks * p.threads_per_block;
+    int spt = p.orbits_per_thread > 0 ? p.orbits_per_thread : 1;
+    k_sample<<<p.blocks, p.threads_per_block>>>(
+        p.d_hist, p.width, p.height,
+        spt, p.rng_seed,
+        p.budget_r, p.budget_g, p.budget_b,
+        sample_cx, sample_cy, sample_radius, uniform_area,
+        (float)p.center_re, (float)p.center_im, cos_nr, sin_nr,
+        view_y_span, aspect,
+        bailout_radius_sq, anti
+    );
+    (void)total_threads;
+    cudaEventRecord(g_t1);
+    cudaEventSynchronize(g_t1);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, g_t0, g_t1);
+    g_last_ms = ms;
+}
+
+// MH sampling intentionally removed — reference uses pure uniform-disk sampling.
+// We keep the API stubs so existing renderer code links.
+MHChainState* alloc_chains(int n) {
+    MHChainState* p = nullptr;
+    CK(cudaMalloc(&p, sizeof(MHChainState) * (size_t)n));
+    return p;
+}
+void free_chains(MHChainState* d_chains) { if (d_chains) cudaFree(d_chains); }
+void init_chains(MHChainState*, int, uint32_t, double, double, double, int, int, int) {}
+void launch_mh(const LaunchParams& p, MHChainState*, int) { launch_uniform(p); }
+
+void reduce_max(const unsigned int* d_hist, int width, int height, unsigned int* d_max3) {
+    // Max values are kept by the kernel via atomicMax, stored at the tail of
+    // d_hist starting at index (W*H*4). Copy the three R/G/B max u32s out.
+    cudaMemcpy(d_max3, d_hist + (size_t)width * height * 4, sizeof(unsigned int) * 3,
+               cudaMemcpyDeviceToDevice);
+}
+
+double last_kernel_ms() { return g_last_ms; }
+
+}  // namespace buddhabrot
