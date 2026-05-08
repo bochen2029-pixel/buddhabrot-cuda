@@ -6,6 +6,8 @@ The Buddhabrot is the *inverse* of the Mandelbrot: rather than colouring each pi
 
 The algorithm is a CUDA port of the WebGPU implementation at [TheCymaera/buddhabrot](https://github.com/TheCymaera/buddhabrot) ([live demo](https://heledron.com/misc/buddhabrot/)) — same view geometry, same per-step channel writes, same `1 − (1−t)^γ` tone-map, same disk-of-radius-2.5 c-sampling. Faster, because: native CUDA + RTX 40/50-class GPU + no browser overhead.
 
+**v3 additions** (over the reference): Metropolis-Hastings importance sampling kicks in above zoom 2× to keep deep zoom usable; an NVIDIA OptiX 9.1 HDR denoiser cleans up MH noise in real time; the GLSL tone-map shader is replaced with a CUDA `k_tonemap` kernel that hybridises per-channel-max and shared-max normalization to keep hue stable across zoom levels.
+
 ---
 
 ## Run
@@ -114,12 +116,25 @@ Fragment shader: tone-map (1 - (1-t)^γ)  →  default framebuffer (interactive)
 ```
 
 CUDA kernel:
-- Sample c uniformly in disk(centre=(0,0), radius=2.5).
+- Sample c uniformly in disk(centre=(0,0), radius=2.5) at zoom≤2; switch to Metropolis-Hastings chain mutation at zoom>2.
 - Iterate z = z² + c with bailout |z|² > 16, max iter = 1000.
 - If escaped: replay orbit, at each step i increment R if i ≤ 1000, G if i ≤ 100, B if i ≤ 10.
 - Atomic-add to uint32 histogram. Atomic-max maintained in tail of buffer.
 
 The per-step channel-write logic is the conceptual core of the natural-color emergence: long orbits fill R, brief orbits fill all three. Yellow/orange highlights, teal-grey shadows.
+
+### v3 post-process pipeline
+
+```
+hist (RGBA32UI)
+  → reduce_max
+  → k_tonemap         (hybrid per-channel/shared-max, zoom-adaptive)
+  → OptiX HDR denoise (single-frame, no albedo/normal guides)
+  → k_float4_to_rgba8 (pack to display tex format)
+  → GL PBO → glTexSubImage2D → display quad
+```
+
+OptiX integration is via function-table dispatch (`optixInit()` from `optix_stubs.h`) — no `.lib` link, the loader pulls `nvoptix.dll` from the NVIDIA driver at runtime. CMake auto-detects the OptiX SDK at `C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.1.0/include`; if absent, denoising is compiled out and the renderer falls back to direct passthrough.
 
 ## Position in canon
 

@@ -1,9 +1,15 @@
 # Buddhabrot CUDA — Build Complete
 
 **Operator:** Bo Chen
-**Build sessions:** 2026-05-07 (multiple)
+**Build sessions:** 2026-05-07 (multiple — v1 reference port, v2 MH+auto-exposure, v3 OptiX denoiser + CUDA tone-map)
 **Repository:** `C:\Buddhabrot_CUDA\`
 **Algorithm reference:** [TheCymaera/buddhabrot](https://github.com/TheCymaera/buddhabrot) — WebGPU implementation, ported to CUDA.
+
+## Versions
+
+- **v1** (commit `1c6cccc`) — Reference-aligned port: TheCymaera algorithm 1:1, pure uniform disk sampling, GLSL tone-map shader. Looks correct at zoom=1, slows down at zoom because uniform sampling rejects most orbits.
+- **v2** (commit `0b78117`) — Metropolis-Hastings importance sampling activated above zoom=2×, plus zoom-aware auto-exposure (`1/zoom^0.65`). Zoom usable, but at deep zoom the R-channel dominates (MH preferentially finds long orbits, which write 100× more to R than B).
+- **v3** (commit `084667f`) — OptiX 9.1 HDR denoiser as post-process; GLSL fragment shader replaced with CUDA `k_tonemap` kernel; zoom-adaptive blend between per-channel-max and shared-max normalization (preserves canonical blue/teal at zoom=1, suppresses single-channel saturation at zoom>10×).
 
 ---
 
@@ -49,7 +55,23 @@ Once the kernel matched reference, the natural color emerged from raw R/G/B. No 
 
 ## Final binary
 
-`dist/buddhabrot.exe`, 1.5 MB. Depends only on Windows OS DLLs (KERNEL32, USER32, GDI32, SHELL32, IMM32). Statically linked CRT and CUDA runtime.
+`build/buddhabrot.exe`, ~1.6 MB (v3 grew from 1.5 MB after adding OptiX function-table dispatch + CUDA tone-map kernel). Depends only on Windows OS DLLs (KERNEL32, USER32, GDI32, SHELL32, IMM32) and `nvoptix.dll` (loaded at runtime via `LoadLibrary`; ships with the NVIDIA driver, not OptiX SDK). Statically linked CRT and CUDA runtime.
+
+## v3 pipeline
+
+```
+CUDA kernel (uniform or MH)
+  → unsigned int RGBA32 histogram (W×H×16 bytes, +12 bytes max-slot tail)
+  → reduce_max  (atomicMax tail-slot fetch)
+  → k_tonemap   (CUDA: hist → float4 in [0,1] with hybrid per-channel/shared-max norm)
+  → OptiX HDR denoise (single-frame, no albedo/normal guides)
+  → k_float4_to_rgba8  (CUDA: pack to uint32 RGBA8)
+  → cudaGraphicsResourceMap → GL PBO (write-discard)
+  → glTexSubImage2D (RGBA8 display tex)
+  → fullscreen quad shader (passthrough)
+```
+
+OptiX denoiser runs at the framebuffer resolution every frame. Cost ~0.5–2 ms on RTX 4070 Ti SUPER at 1920×1080. Toggle via `Renderer::set_denoise_enabled(false)` to bypass.
 
 ## Sample renders
 
@@ -83,6 +105,7 @@ GPU memory budget: histogram = `W × H × 16` bytes. 8K square = 944 MB. 16K squ
 
 - **Sparse at high resolution + low frames.** At 8K you need either many more frames or an `--exposure` boost to compensate for the per-pixel hit-count drop. Both are valid; the user can pick.
 - **Single palette.** I removed my custom palette LUTs because the reference doesn't have them — natural raw R/G/B is what the reference image gets its character from. If a user wants a custom palette, that's a small fragment-shader edit.
+- **Zoom hue tradeoff.** With MH importance sampling active (zoom>2×), long orbits are oversampled and write 100:10:1 to R:G:B per orbit step. The v3 zoom-adaptive shared-max blend prevents harsh yellow-banana saturation but produces a sepia-leaning palette at deep zoom rather than the canonical gold-on-teal of zoom=1. This is intrinsic to MH sampling, not a bug — the cure (uniform sampling at zoom) costs ~100× more frames for equal SNR. Toggle via `Renderer::set_shared_max_norm(false)` to revert to per-channel norm.
 - **No deep zoom (>1000×).** f32 precision runs out around zoom ~10⁵×. Phase-2 work would need f64 orbit iteration and/or perturbation theory.
 - **No animation/keyframes.** Reference repo has Timeline class for keyframe animation. Out of scope here.
 
