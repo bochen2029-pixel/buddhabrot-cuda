@@ -305,8 +305,31 @@ void Renderer::launch_buddhabrot(App& app, void* hist_buffer) {
 
     auto t_start = std::chrono::high_resolution_clock::now();
 
-    // Reference-style: pure uniform sampling in disk(0, 2.5). No MH needed.
-    launch_uniform(p);
+    // Zoom level: 1.0 = default view (viewYSpan=4 → scale=2). At zoom>2 the
+    // uniform-disk kernel wastes most orbits on c-values that miss the viewport;
+    // mix in MH proportionally. At zoom=1 keep pure uniform — that's what
+    // matches the reference and looks great.
+    const double default_scale = 2.0;
+    const double zoom = default_scale / std::max(1e-12, v.scale);
+    const float  uniform_frac = (zoom <= 2.0) ? 1.0f
+                              : (zoom <= 10.0) ? 0.50f
+                              : (zoom <= 50.0) ? 0.20f
+                              : 0.10f;
+
+    LaunchParams up = p;
+    up.orbits_per_thread = std::max(1, (int)(p.orbits_per_thread * uniform_frac));
+    if (up.orbits_per_thread > 0 && uniform_frac > 0.0f) {
+        launch_uniform(up);
+    }
+
+    if (uniform_frac < 1.0f) {
+        LaunchParams mp = p;
+        mp.threads_per_block = 256;
+        mp.blocks = (chain_count_ + mp.threads_per_block - 1) / mp.threads_per_block;
+        mp.orbits_per_thread = std::max(1, (int)(p.orbits_per_thread * (1.0f - uniform_frac)));
+        launch_mh(mp, static_cast<MHChainState*>(d_chains_), chain_count_);
+    }
+
     cudaDeviceSynchronize();
     auto t_end = std::chrono::high_resolution_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -404,11 +427,25 @@ void Renderer::render_display_only(App& app) {
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    if (u_max_ >= 0)        glUniform3ui(u_max_, h_max[0], h_max[1], h_max[2]);
-    if (u_exposure_ >= 0)   glUniform1f(u_exposure_, app.view().exposure);
-    if (u_gamma_ >= 0)      glUniform1f(u_gamma_, app.view().gamma);
-    if (u_nebulabrot_ >= 0) glUniform1i(u_nebulabrot_, app.view().palette);
-    if (u_norm_floor_ >= 0) glUniform1f(u_norm_floor_, 15.0f);
+    // Zoom-aware auto-exposure: MH at zoom delivers many more hits per pixel
+    // than uniform sampling at zoom=1, so the exposure that looks right at
+    // zoom=1 over-saturates at deep zoom. Scale exposure ∝ 1/sqrt(zoom)
+    // beyond zoom=2× so perceived brightness stays roughly stable.
+    {
+        const double default_scale = 2.0;
+        const double zoom = default_scale / std::max(1e-12, app.view().scale);
+        // 1 / zoom^0.65 — empirically the curve that holds zoom=10/30/100
+        // perceived brightness near the zoom=1 baseline.
+        const float  zoom_exposure_scale = (zoom <= 1.5) ? 1.0f
+                                          : (float)(1.0 / std::pow(zoom, 0.65));
+        const float  effective_exposure = app.view().exposure * zoom_exposure_scale;
+
+        if (u_max_ >= 0)        glUniform3ui(u_max_, h_max[0], h_max[1], h_max[2]);
+        if (u_exposure_ >= 0)   glUniform1f(u_exposure_, effective_exposure);
+        if (u_gamma_ >= 0)      glUniform1f(u_gamma_, app.view().gamma);
+        if (u_nebulabrot_ >= 0) glUniform1i(u_nebulabrot_, app.view().palette);
+        if (u_norm_floor_ >= 0) glUniform1f(u_norm_floor_, 15.0f);
+    }
 
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -488,11 +525,25 @@ void Renderer::render_frame(App& app) {
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    if (u_max_ >= 0)        glUniform3ui(u_max_, h_max[0], h_max[1], h_max[2]);
-    if (u_exposure_ >= 0)   glUniform1f(u_exposure_, app.view().exposure);
-    if (u_gamma_ >= 0)      glUniform1f(u_gamma_, app.view().gamma);
-    if (u_nebulabrot_ >= 0) glUniform1i(u_nebulabrot_, app.view().palette);
-    if (u_norm_floor_ >= 0) glUniform1f(u_norm_floor_, 15.0f);
+    // Zoom-aware auto-exposure: MH at zoom delivers many more hits per pixel
+    // than uniform sampling at zoom=1, so the exposure that looks right at
+    // zoom=1 over-saturates at deep zoom. Scale exposure ∝ 1/sqrt(zoom)
+    // beyond zoom=2× so perceived brightness stays roughly stable.
+    {
+        const double default_scale = 2.0;
+        const double zoom = default_scale / std::max(1e-12, app.view().scale);
+        // 1 / zoom^0.65 — empirically the curve that holds zoom=10/30/100
+        // perceived brightness near the zoom=1 baseline.
+        const float  zoom_exposure_scale = (zoom <= 1.5) ? 1.0f
+                                          : (float)(1.0 / std::pow(zoom, 0.65));
+        const float  effective_exposure = app.view().exposure * zoom_exposure_scale;
+
+        if (u_max_ >= 0)        glUniform3ui(u_max_, h_max[0], h_max[1], h_max[2]);
+        if (u_exposure_ >= 0)   glUniform1f(u_exposure_, effective_exposure);
+        if (u_gamma_ >= 0)      glUniform1f(u_gamma_, app.view().gamma);
+        if (u_nebulabrot_ >= 0) glUniform1i(u_nebulabrot_, app.view().palette);
+        if (u_norm_floor_ >= 0) glUniform1f(u_norm_floor_, 15.0f);
+    }
 
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);

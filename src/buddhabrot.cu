@@ -64,6 +64,20 @@ __device__ __forceinline__ float u01(uint32_t& s) {
     return (float)xorshift32(s) * (1.0f / 4294967296.0f);
 }
 
+__device__ __forceinline__ float random_f32_unit_safe(uint32_t& s) {
+    return u01(s);
+}
+
+// Two independent N(0, 1) Gaussians via Box-Muller.
+__device__ __forceinline__ void gauss2(uint32_t& s, float& g0, float& g1) {
+    float u1 = fmaxf(u01(s), 1e-7f);
+    float u2 = u01(s);
+    float r = sqrtf(-2.0f * logf(u1));
+    float a = 6.2831853f * u2;
+    g0 = r * cosf(a);
+    g1 = r * sinf(a);
+}
+
 // Sample a point inside a disk centred on `center` with radius `radius`.
 // `uniform_area` = true gives area-uniform (sqrt of radial u). Otherwise concentrated.
 __device__ __forceinline__ float2 sample_disk(uint32_t& s, float cx, float cy, float radius, bool uniform_area) {
@@ -187,6 +201,163 @@ __global__ void k_sample(
     }
 }
 
+// ---------- Metropolis-Hastings sampling (zoom-only) ----------
+//
+// At zoom > ~2× the uniform disk-sampling kernel above wastes most of its
+// orbits — they iterate but never visit the visible viewport. MH biases the
+// c-sampling toward c-values whose orbits *do* visit it. Each thread carries
+// a chain (cx, cy, energy=hits-in-viewport) across kernel calls. Each step
+// proposes a small mutation, accepts with prob = E_proposal / E_current, and
+// always replays the proposed orbit's hits regardless of accept/reject (the
+// orbit was traced anyway). 90 % small mutation + 10 % large redraw.
+
+__device__ __forceinline__ int count_hits_in_viewport(
+    float cx, float cy, int max_iter,
+    int W, int H,
+    float view_cx, float view_cy,
+    float cos_neg_rot, float sin_neg_rot,
+    float view_y_span, float view_aspect_ratio,
+    float escape_radius_sq,
+    int* out_iter
+) {
+    float zx = 0.0f, zy = 0.0f;
+    int hits = 0;
+    int it = 0;
+    while (it < max_iter) {
+        float zx2 = zx * zx;
+        float zy2 = zy * zy;
+        float new_zx = zx2 - zy2 + cx;
+        zy = 2.0f * zx * zy + cy;
+        zx = new_zx;
+        it++;
+        // Same world-to-pixel as the histogram-write path.
+        float ox = zx - view_cx;
+        float oy = zy - view_cy;
+        float rx = cos_neg_rot * ox - sin_neg_rot * oy;
+        float ry = sin_neg_rot * ox + cos_neg_rot * oy;
+        float half_w = view_y_span * 0.5f * view_aspect_ratio;
+        float half_h = view_y_span * 0.5f;
+        if (rx > -half_w && rx < half_w && ry > -half_h && ry < half_h) hits++;
+        if (zx * zx + zy * zy > escape_radius_sq) {
+            *out_iter = it;
+            return hits;
+        }
+    }
+    *out_iter = -1;   // didn't escape — interior
+    return 0;
+}
+
+__global__ void k_mh_init(
+    buddhabrot::MHChainState* chains, int N, uint32_t seed,
+    int max_iter,
+    float sample_cx, float sample_cy, float sample_radius,
+    float view_cx, float view_cy,
+    float cos_neg_rot, float sin_neg_rot,
+    float view_y_span, float view_aspect_ratio,
+    float escape_radius_sq,
+    int W, int H
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= N) return;
+    uint32_t state = seed + tid * 747796405u + 1u;
+    state = pcg_hash(state);
+    if (state == 0u) state = 1u;
+
+    // Search up to 256 random c-values; pick the one whose orbit hits the viewport
+    // most. Even a single hit is enough seed for MH to bootstrap from.
+    float best_cx = 0.0f, best_cy = 0.0f;
+    int   best_hits = 0;
+    for (int t = 0; t < 256; t++) {
+        float2 c = sample_disk(state, sample_cx, sample_cy, sample_radius, true);
+        int it = -1;
+        int h = count_hits_in_viewport(c.x, c.y, max_iter, W, H,
+                                       view_cx, view_cy, cos_neg_rot, sin_neg_rot,
+                                       view_y_span, view_aspect_ratio, escape_radius_sq, &it);
+        if (it < 0) continue;            // didn't escape — interior, skip
+        if (h > best_hits) {
+            best_cx = c.x;
+            best_cy = c.y;
+            best_hits = h;
+            if (best_hits >= 4) break;   // good enough; MH will refine
+        }
+    }
+    chains[tid].cx = best_cx;
+    chains[tid].cy = best_cy;
+    chains[tid].energy = (float)max(best_hits, 1);
+    chains[tid].rng = state;
+}
+
+__global__ void k_mh_step(
+    buddhabrot::MHChainState* chains, int N,
+    unsigned int* hist, int W, int H,
+    int steps_per_thread,
+    int max_iter_r, int max_iter_g, int max_iter_b,
+    float sample_cx, float sample_cy, float sample_radius,
+    float sigma_small, float sigma_large,   // mutation sigmas (small primary, large for occasional kicks)
+    float view_cx, float view_cy,
+    float cos_neg_rot, float sin_neg_rot,
+    float view_y_span, float view_aspect_ratio,
+    float escape_radius_sq
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= N) return;
+    buddhabrot::MHChainState st = chains[tid];
+    uint32_t state = st.rng;
+    int max_iter = max_iter_r;
+    if (max_iter_g > max_iter) max_iter = max_iter_g;
+    if (max_iter_b > max_iter) max_iter = max_iter_b;
+
+    for (int s = 0; s < steps_per_thread; s++) {
+        float u = random_f32_unit_safe(state);
+        float prop_cx, prop_cy;
+        if (u < 0.10f) {
+            // 10 % large redraw — uniform disk re-sample.
+            float2 c = sample_disk(state, sample_cx, sample_cy, sample_radius, true);
+            prop_cx = c.x;
+            prop_cy = c.y;
+        } else if (u < 0.40f) {
+            // 30 % medium kick — sigma_large Gaussian.
+            float g0, g1;
+            gauss2(state, g0, g1);
+            prop_cx = st.cx + g0 * sigma_large;
+            prop_cy = st.cy + g1 * sigma_large;
+        } else {
+            // 60 % small mutation — sigma_small Gaussian.
+            float g0, g1;
+            gauss2(state, g0, g1);
+            prop_cx = st.cx + g0 * sigma_small;
+            prop_cy = st.cy + g1 * sigma_small;
+        }
+        // Reject proposals outside the c-disk.
+        float dx = prop_cx - sample_cx, dy = prop_cy - sample_cy;
+        if (dx * dx + dy * dy > sample_radius * sample_radius) continue;
+
+        int it = -1;
+        int h = count_hits_in_viewport(prop_cx, prop_cy, max_iter, W, H,
+                                       view_cx, view_cy, cos_neg_rot, sin_neg_rot,
+                                       view_y_span, view_aspect_ratio, escape_radius_sq, &it);
+        if (it < 0) continue;            // interior — no contribution
+        if (h == 0) continue;            // misses viewport entirely — skip
+
+        // Always accumulate the proposed orbit's hits.
+        accumulate_orbit(prop_cx, prop_cy, it, max_iter_r, max_iter_g, max_iter_b,
+                         hist, W, H, view_cx, view_cy, cos_neg_rot, sin_neg_rot,
+                         view_y_span, view_aspect_ratio, escape_radius_sq);
+
+        // Acceptance: ratio of energies (h vs current).
+        float E_prop = (float)h;
+        float alpha = E_prop / fmaxf(st.energy, 1e-6f);
+        bool accept = (alpha >= 1.0f) || (random_f32_unit_safe(state) < alpha);
+        if (accept) {
+            st.cx = prop_cx;
+            st.cy = prop_cy;
+            st.energy = E_prop;
+        }
+    }
+    st.rng = state;
+    chains[tid] = st;
+}
+
 }  // namespace
 
 namespace buddhabrot {
@@ -247,16 +418,75 @@ void launch_uniform(const LaunchParams& p) {
     g_last_ms = ms;
 }
 
-// MH sampling intentionally removed — reference uses pure uniform-disk sampling.
-// We keep the API stubs so existing renderer code links.
+// MH sampling — gated on zoom in renderer. At zoom ≈ 1× this is unused; at
+// zoom > 2× the renderer mixes uniform + MH; at zoom > 10× MH dominates.
+
 MHChainState* alloc_chains(int n) {
     MHChainState* p = nullptr;
     CK(cudaMalloc(&p, sizeof(MHChainState) * (size_t)n));
     return p;
 }
 void free_chains(MHChainState* d_chains) { if (d_chains) cudaFree(d_chains); }
-void init_chains(MHChainState*, int, uint32_t, double, double, double, int, int, int) {}
-void launch_mh(const LaunchParams& p, MHChainState*, int) { launch_uniform(p); }
+
+void init_chains(MHChainState* d_chains, int n, uint32_t seed,
+                 double center_re, double center_im, double scale,
+                 int width, int height,
+                 int budget_max) {
+    const float view_y_span = (float)(2.0 * scale);
+    const float aspect = (float)width / (float)height;
+    const float rot = 1.5707963267948966f;
+    const float cos_nr = cosf(-rot), sin_nr = sinf(-rot);
+    const int tpb = 256;
+    const int blocks = (n + tpb - 1) / tpb;
+    k_mh_init<<<blocks, tpb>>>(
+        d_chains, n, seed, budget_max,
+        0.0f, 0.0f, 2.5f,                        // sample disk
+        (float)center_re, (float)center_im,
+        cos_nr, sin_nr,
+        view_y_span, aspect,
+        16.0f,                                   // bailout |z|² > 16
+        width, height
+    );
+    CK(cudaDeviceSynchronize());
+}
+
+void launch_mh(const LaunchParams& p, MHChainState* d_chains, int n_chains) {
+    ensure_events();
+    cudaEventRecord(g_t0);
+    const float view_y_span = (float)(2.0 * p.scale);
+    const float aspect = (float)p.width / (float)p.height;
+    const float rot = 1.5707963267948966f;
+    const float cos_nr = cosf(-rot), sin_nr = sinf(-rot);
+    const float sample_radius = 2.5f;
+    const float bailout_sq = 16.0f;
+
+    // Mutation sigmas: sigma_small ~ a few pixels in c-space at current zoom;
+    // sigma_large ~ figure-feature scale (one bulb diameter at default zoom).
+    // Both scale with view_y_span so MH adapts to zoom level.
+    const float sigma_small = fmaxf(view_y_span * 0.005f, 1e-7f);
+    const float sigma_large = fminf(view_y_span * 0.20f, sample_radius * 0.5f);
+
+    const int tpb = p.threads_per_block > 0 ? p.threads_per_block : 256;
+    const int blocks = (n_chains + tpb - 1) / tpb;
+    int spt = p.orbits_per_thread > 0 ? p.orbits_per_thread : 1;
+    k_mh_step<<<blocks, tpb>>>(
+        d_chains, n_chains,
+        p.d_hist, p.width, p.height,
+        spt,
+        p.budget_r, p.budget_g, p.budget_b,
+        0.0f, 0.0f, sample_radius,
+        sigma_small, sigma_large,
+        (float)p.center_re, (float)p.center_im,
+        cos_nr, sin_nr,
+        view_y_span, aspect,
+        bailout_sq
+    );
+    cudaEventRecord(g_t1);
+    cudaEventSynchronize(g_t1);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, g_t0, g_t1);
+    g_last_ms = ms;
+}
 
 void reduce_max(const unsigned int* d_hist, int width, int height, unsigned int* d_max3) {
     // Max values are kept by the kernel via atomicMax, stored at the tail of
