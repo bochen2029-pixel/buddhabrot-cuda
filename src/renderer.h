@@ -60,9 +60,17 @@ private:
     int hist_h_ = 0;
 
     // CUDA buffers
-    void* d_hist_ = nullptr;        // float4 per pixel — CUDA-mapped from PBO each frame
-    void* d_chains_ = nullptr;      // MH chain state (Phase 5)
+    void* d_hist_ = nullptr;        // RGBA32UI histogram (orbit-step accumulation)
+    void* d_chains_ = nullptr;      // MH chain state
     int   chain_count_ = 0;
+
+    // CUDA tone-map + denoise pipeline buffers (replace the GLSL tone-map path).
+    float*        d_tonemap_   = nullptr;  // float4 W*H — tone-mapped intensities in [0,1]
+    float*        d_denoised_  = nullptr;  // float4 W*H — OptiX denoised result
+    unsigned int* d_rgba8_     = nullptr;  // packed RGBA8, W*H u32 — uploaded to display tex
+    unsigned int* d_max3_      = nullptr;  // 3 u32 — R/G/B max values from reduce_max
+    bool          denoise_enabled_ = true;
+    bool          shared_max_norm_ = true;
 
     // Sampling auto-tune
     uint64_t orbits_this_frame_ = 256 * 1024;
@@ -76,6 +84,10 @@ private:
 
     public:
     const float* last_max() const { return last_max_; }
+    bool denoise_enabled() const { return denoise_enabled_; }
+    void set_denoise_enabled(bool v) { denoise_enabled_ = v; }
+    bool shared_max_norm() const { return shared_max_norm_; }
+    void set_shared_max_norm(bool v) { shared_max_norm_ = v; }
     private:
 
     // Tone-mapping uniforms (uniform locations cached)

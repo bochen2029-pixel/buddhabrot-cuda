@@ -16,6 +16,9 @@
 
 #include "app.h"
 #include "buddhabrot.cuh"
+#if defined(BUDDHABROT_HAS_OPTIX)
+#include "denoiser.cuh"
+#endif
 
 namespace {
 
@@ -35,25 +38,11 @@ void main() {
 const char* kFragSrc = R"GLSL(
 #version 460 core
 in vec2 v_uv;
-uniform usampler2D u_hist;
-uniform uvec3 u_max;
-uniform float u_exposure;       // unused with this tone-map; kept for ABI
-uniform float u_gamma;          // tone-map gamma (default 4.0 — TheCymaera reference)
-uniform int   u_palette;        // unused (kept for ABI)
+uniform sampler2D u_image;       // RGBA8 already-tone-mapped (and optionally denoised) image
 out vec4 fragColor;
 
-// TheCymaera-style per-channel tone-map. exposure boosts t before gamma so
-// the user can compensate for extreme max-to-typical ratios (which happen at
-// high orbit counts where hot pixels saturate the per-channel max).
-const float NORMALIZATION_FLOOR = 15.0;
-
 void main() {
-    uvec4 raw_u = texture(u_hist, v_uv);
-    vec3  raw   = vec3(raw_u.rgb);
-    vec3 m = max(vec3(u_max), vec3(NORMALIZATION_FLOOR));
-    vec3 t = clamp((raw / m) * u_exposure, vec3(0.0), vec3(1.0));
-    vec3 toned = vec3(1.0) - pow(vec3(1.0) - t, vec3(u_gamma));
-    fragColor = vec4(toned, 1.0);
+    fragColor = texture(u_image, v_uv);
 }
 )GLSL";
 
@@ -128,37 +117,53 @@ bool Renderer::create_hist_resources(int w, int h) {
     // and 1080p+ pixel density makes the lack of bilinear inconsequential.
     glGenTextures(1, &hist_tex_);
     glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    // Display texture is now plain RGBA8 — the CUDA tone-map + (optional)
+    // OptiX denoise + float4→RGBA8 chain produces final pixels and we just
+    // pass them through a trivial fragment shader.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, w, h, 0,
-                 GL_RGBA_INTEGER, GL_UNSIGNED_INT, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    // GL pixel-unpack buffer for CUDA↔GL transfers.
+    // PBO sized for RGBA8 transfers (one byte per channel × 4 channels = 4 bytes/pixel).
     glGenBuffers(1, &hist_pbo_);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, hist_pbo_);
     glBufferData(GL_PIXEL_UNPACK_BUFFER,
-                 (GLsizeiptr)w * h * 4 * sizeof(unsigned int),
+                 (GLsizeiptr)w * h * 4,
                  nullptr, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-    // Register the PBO with CUDA. We'll map per-frame for write-discard semantics.
     cudaGraphicsResource* res = nullptr;
     cudaError_t e = cudaGraphicsGLRegisterBuffer(&res, hist_pbo_,
-                                                 cudaGraphicsRegisterFlagsNone);
+                                                 cudaGraphicsRegisterFlagsWriteDiscard);
     if (e != cudaSuccess) {
         std::fprintf(stderr, "cudaGraphicsGLRegisterBuffer: %s\n", cudaGetErrorString(e));
         return false;
     }
     cuda_pbo_ = res;
 
-    // Allocate the persistent histogram in device memory (the PBO is the bridge for display).
+    // Persistent histogram in CUDA memory.
     d_hist_ = static_cast<void*>(buddhabrot::alloc_hist(w, h));
 
-    // Allocate MH chains.
-    chain_count_ = 1 << 16;  // 65 536 chains
+    // CUDA tone-map / denoise pipeline buffers.
+    cudaMalloc(reinterpret_cast<void**>(&d_tonemap_),  (size_t)w * h * sizeof(float) * 4);
+    cudaMalloc(reinterpret_cast<void**>(&d_denoised_), (size_t)w * h * sizeof(float) * 4);
+    cudaMalloc(reinterpret_cast<void**>(&d_rgba8_),    (size_t)w * h * sizeof(unsigned int));
+    cudaMalloc(reinterpret_cast<void**>(&d_max3_),     sizeof(unsigned int) * 3);
+
+#if defined(BUDDHABROT_HAS_OPTIX)
+    if (denoise_enabled_) {
+        if (!denoiser::init(w, h)) {
+            std::fprintf(stderr, "[renderer] denoiser unavailable: %s — disabling\n",
+                         denoiser::last_error());
+            denoise_enabled_ = false;
+        }
+    }
+#endif
+
+    chain_count_ = 1 << 16;
     d_chains_ = buddhabrot::alloc_chains(chain_count_);
     return d_hist_ != nullptr;
 }
@@ -184,6 +189,10 @@ void Renderer::destroy_hist_resources() {
         buddhabrot::free_chains(static_cast<buddhabrot::MHChainState*>(d_chains_));
         d_chains_ = nullptr;
     }
+    if (d_tonemap_)  { cudaFree(d_tonemap_);  d_tonemap_ = nullptr; }
+    if (d_denoised_) { cudaFree(d_denoised_); d_denoised_ = nullptr; }
+    if (d_rgba8_)    { cudaFree(d_rgba8_);    d_rgba8_ = nullptr; }
+    if (d_max3_)     { cudaFree(d_max3_);     d_max3_ = nullptr; }
 }
 
 bool Renderer::init(int fb_w, int fb_h) {
@@ -365,32 +374,12 @@ void Renderer::run_compute_only(App& app) {
 }
 
 void Renderer::render_display_only(App& app) {
-    // PBO copy + tex upload + reduce-max + tone-map quad. Mirrors the second
-    // half of render_frame() but doesn't run any kernel.
+    // CUDA tone-map → (optional OptiX denoise) → RGBA8 → PBO → texture → quad.
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    cudaGraphicsResource* res = static_cast<cudaGraphicsResource*>(cuda_pbo_);
-    cudaGraphicsMapResources(1, &res, 0);
-    void* dev_ptr = nullptr;
-    size_t mapped_size = 0;
-    cudaGraphicsResourceGetMappedPointer(&dev_ptr, &mapped_size, res);
-    cudaMemcpy(dev_ptr, d_hist_,
-               (size_t)hist_w_ * hist_h_ * 4 * sizeof(unsigned int),
-               cudaMemcpyDeviceToDevice);
-    cudaGraphicsUnmapResources(1, &res, 0);
-
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, hist_pbo_);
-    glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hist_w_, hist_h_,
-                    GL_RGBA_INTEGER, GL_UNSIGNED_INT, (void*)0);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-    static unsigned int* d_max = nullptr;
-    if (!d_max) cudaMalloc(&d_max, sizeof(unsigned int) * 3);
-    buddhabrot::reduce_max(static_cast<unsigned int*>(d_hist_), hist_w_, hist_h_, d_max);
+    buddhabrot::reduce_max(static_cast<unsigned int*>(d_hist_), hist_w_, hist_h_, d_max3_);
     unsigned int h_max[3] = {1u, 1u, 1u};
-    cudaMemcpy(h_max, d_max, sizeof(h_max), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_max, d_max3_, sizeof(h_max), cudaMemcpyDeviceToHost);
     for (int i = 0; i < 3; ++i) h_max[i] = std::max(h_max[i], 1u);
     last_max_[0] = (float)h_max[0];
     last_max_[1] = (float)h_max[1];
@@ -398,22 +387,59 @@ void Renderer::render_display_only(App& app) {
     std::fprintf(stderr, "[display_only] R_max=%u G_max=%u B_max=%u\n",
                  h_max[0], h_max[1], h_max[2]);
 
-    // Debug: dump a few pixel values from the histogram.
+    const double default_scale = 2.0;
+    const double zoom = default_scale / std::max(1e-12, app.view().scale);
+    const float zoom_exposure_scale = (zoom <= 1.5) ? 1.0f
+                                                    : (float)(1.0 / std::pow(zoom, 0.65));
+    const float effective_exposure = app.view().exposure * zoom_exposure_scale;
+
+    buddhabrot::TonemapParams tp{};
+    tp.d_hist = static_cast<unsigned int*>(d_hist_);
+    tp.d_out  = d_tonemap_;
+    tp.width  = hist_w_;
+    tp.height = hist_h_;
+    tp.max_r  = h_max[0];
+    tp.max_g  = h_max[1];
+    tp.max_b  = h_max[2];
+    tp.exposure   = effective_exposure;
+    tp.gamma      = app.view().gamma;
+    tp.norm_floor = 15.0f;
+    // Zoom-adaptive blend: at zoom≤2 use per-channel (preserves the natural
+    // blue/teal background tint); ramp toward shared-max as zoom increases so
+    // the R-dominance from MH-found long orbits doesn't yellow-banana the image.
     {
-        const int sample_pixels[] = {
-            (hist_h_/2) * hist_w_ + (hist_w_/2),   // image centre
-            (hist_h_/4) * hist_w_ + (hist_w_/2),   // upper-middle
-            (hist_h_/2) * hist_w_ + (hist_w_/4),   // left-middle
-            10 * hist_w_ + 10,                     // top-left corner
-        };
-        for (int s = 0; s < 4; ++s) {
-            unsigned int vals[4] = {0,0,0,0};
-            cudaMemcpy(vals, ((unsigned int*)d_hist_) + sample_pixels[s] * 4,
-                       sizeof(vals), cudaMemcpyDeviceToHost);
-            std::fprintf(stderr, "  pixel[%d] R=%u G=%u B=%u A=%u\n",
-                         sample_pixels[s], vals[0], vals[1], vals[2], vals[3]);
+        float blend = (float)((zoom - 2.0) / 8.0);
+        if (blend < 0.0f) blend = 0.0f;
+        if (blend > 1.0f) blend = 1.0f;
+        tp.use_shared_max = shared_max_norm_ ? blend : 0.0f;
+    }
+    buddhabrot::launch_tonemap_to_float4(tp);
+
+    const float* display_floats = d_tonemap_;
+#if defined(BUDDHABROT_HAS_OPTIX)
+    if (denoise_enabled_ && denoiser::ready()) {
+        if (denoiser::denoise(d_tonemap_, d_denoised_)) {
+            display_floats = d_denoised_;
         }
     }
+#endif
+
+    buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_);
+
+    cudaGraphicsResource* res = static_cast<cudaGraphicsResource*>(cuda_pbo_);
+    cudaGraphicsMapResources(1, &res, 0);
+    void* dev_ptr = nullptr;
+    size_t mapped_size = 0;
+    cudaGraphicsResourceGetMappedPointer(&dev_ptr, &mapped_size, res);
+    cudaMemcpy(dev_ptr, d_rgba8_, (size_t)hist_w_ * hist_h_ * 4, cudaMemcpyDeviceToDevice);
+    cudaGraphicsUnmapResources(1, &res, 0);
+
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, hist_pbo_);
+    glBindTexture(GL_TEXTURE_2D, hist_tex_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hist_w_, hist_h_,
+                    GL_RGBA, GL_UNSIGNED_BYTE, (void*)0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
     if (output_fbo_) {
         glBindFramebuffer(GL_FRAMEBUFFER, output_fbo_);
@@ -427,26 +453,6 @@ void Renderer::render_display_only(App& app) {
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    // Zoom-aware auto-exposure: MH at zoom delivers many more hits per pixel
-    // than uniform sampling at zoom=1, so the exposure that looks right at
-    // zoom=1 over-saturates at deep zoom. Scale exposure ∝ 1/sqrt(zoom)
-    // beyond zoom=2× so perceived brightness stays roughly stable.
-    {
-        const double default_scale = 2.0;
-        const double zoom = default_scale / std::max(1e-12, app.view().scale);
-        // 1 / zoom^0.65 — empirically the curve that holds zoom=10/30/100
-        // perceived brightness near the zoom=1 baseline.
-        const float  zoom_exposure_scale = (zoom <= 1.5) ? 1.0f
-                                          : (float)(1.0 / std::pow(zoom, 0.65));
-        const float  effective_exposure = app.view().exposure * zoom_exposure_scale;
-
-        if (u_max_ >= 0)        glUniform3ui(u_max_, h_max[0], h_max[1], h_max[2]);
-        if (u_exposure_ >= 0)   glUniform1f(u_exposure_, effective_exposure);
-        if (u_gamma_ >= 0)      glUniform1f(u_gamma_, app.view().gamma);
-        if (u_nebulabrot_ >= 0) glUniform1i(u_nebulabrot_, app.view().palette);
-        if (u_norm_floor_ >= 0) glUniform1f(u_norm_floor_, 15.0f);
-    }
-
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);
@@ -459,60 +465,79 @@ void Renderer::render_display_only(App& app) {
 void Renderer::render_frame(App& app) {
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    // 1. Map the PBO to CUDA → kernel writes histogram → unmap.
-    cudaGraphicsResource* res = static_cast<cudaGraphicsResource*>(cuda_pbo_);
+    // 1. CUDA buddhabrot kernel updates d_hist_ in place.
+    if (!app.view().paused) launch_buddhabrot(app, d_hist_);
 
-    if (!app.view().paused) {
-        cudaGraphicsMapResources(1, &res, 0);
-        void* dev_ptr = nullptr;
-        size_t mapped_size = 0;
-        cudaGraphicsResourceGetMappedPointer(&dev_ptr, &mapped_size, res);
-        // Strategy: kernel writes into d_hist_ (persists across frames), then we
-        // copy d_hist_ → mapped PBO for upload to the display texture.
-        launch_buddhabrot(app, d_hist_);
-        cudaMemcpy(dev_ptr, d_hist_,
-                   (size_t)hist_w_ * hist_h_ * 4 * sizeof(unsigned int),
-                   cudaMemcpyDeviceToDevice);
-        cudaGraphicsUnmapResources(1, &res, 0);
-    } else {
-        cudaGraphicsMapResources(1, &res, 0);
-        void* dev_ptr = nullptr;
-        size_t mapped_size = 0;
-        cudaGraphicsResourceGetMappedPointer(&dev_ptr, &mapped_size, res);
-        cudaMemcpy(dev_ptr, d_hist_,
-                   (size_t)hist_w_ * hist_h_ * 4 * sizeof(unsigned int),
-                   cudaMemcpyDeviceToDevice);
-        cudaGraphicsUnmapResources(1, &res, 0);
-    }
-
-    // 2. Upload PBO → integer texture.
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, hist_pbo_);
-    glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hist_w_, hist_h_,
-                    GL_RGBA_INTEGER, GL_UNSIGNED_INT, (void*)0);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-    // 3. Reduce-max for tone mapping. uint values; uniform takes uvec3.
-    static unsigned int* d_max = nullptr;
-    if (!d_max) cudaMalloc(&d_max, sizeof(unsigned int) * 3);
-    buddhabrot::reduce_max(static_cast<unsigned int*>(d_hist_), hist_w_, hist_h_, d_max);
+    // 2. reduce_max → R/G/B max u32s for tone-map normalisation.
+    buddhabrot::reduce_max(static_cast<unsigned int*>(d_hist_), hist_w_, hist_h_, d_max3_);
     unsigned int h_max[3] = {1u, 1u, 1u};
-    cudaMemcpy(h_max, d_max, sizeof(h_max), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_max, d_max3_, sizeof(h_max), cudaMemcpyDeviceToHost);
     for (int i = 0; i < 3; ++i) h_max[i] = std::max(h_max[i], 1u);
     last_max_[0] = (float)h_max[0];
     last_max_[1] = (float)h_max[1];
     last_max_[2] = (float)h_max[2];
-    if ((app.frame_index() & 63) == 0) {
-        std::fprintf(stderr, "[max f=%llu] R=%u G=%u B=%u orbits=%lluM\n",
-                     (unsigned long long)app.frame_index(),
-                     h_max[0], h_max[1], h_max[2],
-                     (unsigned long long)(total_orbits_ / 1'000'000));
+
+    // 3. CUDA tone-map: histogram → float4 with a SHARED max so colour ratios
+    //    are preserved across zoom (kills the yellow-banana hue drift).
+    const double default_scale = 2.0;
+    const double zoom = default_scale / std::max(1e-12, app.view().scale);
+    const float zoom_exposure_scale = (zoom <= 1.5) ? 1.0f
+                                                    : (float)(1.0 / std::pow(zoom, 0.65));
+    const float effective_exposure = app.view().exposure * zoom_exposure_scale;
+
+    buddhabrot::TonemapParams tp{};
+    tp.d_hist  = static_cast<unsigned int*>(d_hist_);
+    tp.d_out   = d_tonemap_;
+    tp.width   = hist_w_;
+    tp.height  = hist_h_;
+    tp.max_r   = h_max[0];
+    tp.max_g   = h_max[1];
+    tp.max_b   = h_max[2];
+    tp.exposure   = effective_exposure;
+    tp.gamma      = app.view().gamma;
+    tp.norm_floor = 15.0f;
+    // Zoom-adaptive blend: at zoom≤2 use per-channel (preserves the natural
+    // blue/teal background tint); ramp toward shared-max as zoom increases so
+    // the R-dominance from MH-found long orbits doesn't yellow-banana the image.
+    {
+        float blend = (float)((zoom - 2.0) / 8.0);
+        if (blend < 0.0f) blend = 0.0f;
+        if (blend > 1.0f) blend = 1.0f;
+        tp.use_shared_max = shared_max_norm_ ? blend : 0.0f;
     }
+    buddhabrot::launch_tonemap_to_float4(tp);
 
+    // 4. (Optional) OptiX AI denoise: float4 → float4. If unavailable, just
+    //    forward the tone-mapped buffer directly.
+    const float* display_floats = d_tonemap_;
+#if defined(BUDDHABROT_HAS_OPTIX)
+    if (denoise_enabled_ && denoiser::ready()) {
+        if (denoiser::denoise(d_tonemap_, d_denoised_)) {
+            display_floats = d_denoised_;
+        }
+    }
+#endif
 
-    // 4. Draw fullscreen quad with tone-map shader.
-    // Bind output FBO if one is configured (headless mode); otherwise default backbuffer.
+    // 5. Encode float4 [0,1] → packed RGBA8 for upload.
+    buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_);
+
+    // 6. Stream the RGBA8 buffer to the display texture via PBO.
+    cudaGraphicsResource* res = static_cast<cudaGraphicsResource*>(cuda_pbo_);
+    cudaGraphicsMapResources(1, &res, 0);
+    void* dev_ptr = nullptr;
+    size_t mapped_size = 0;
+    cudaGraphicsResourceGetMappedPointer(&dev_ptr, &mapped_size, res);
+    cudaMemcpy(dev_ptr, d_rgba8_, (size_t)hist_w_ * hist_h_ * 4, cudaMemcpyDeviceToDevice);
+    cudaGraphicsUnmapResources(1, &res, 0);
+
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, hist_pbo_);
+    glBindTexture(GL_TEXTURE_2D, hist_tex_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hist_w_, hist_h_,
+                    GL_RGBA, GL_UNSIGNED_BYTE, (void*)0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+    // 7. Draw fullscreen quad with passthrough shader.
     if (output_fbo_) {
         glBindFramebuffer(GL_FRAMEBUFFER, output_fbo_);
         glViewport(0, 0, output_w_, output_h_);
@@ -525,26 +550,6 @@ void Renderer::render_frame(App& app) {
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    // Zoom-aware auto-exposure: MH at zoom delivers many more hits per pixel
-    // than uniform sampling at zoom=1, so the exposure that looks right at
-    // zoom=1 over-saturates at deep zoom. Scale exposure ∝ 1/sqrt(zoom)
-    // beyond zoom=2× so perceived brightness stays roughly stable.
-    {
-        const double default_scale = 2.0;
-        const double zoom = default_scale / std::max(1e-12, app.view().scale);
-        // 1 / zoom^0.65 — empirically the curve that holds zoom=10/30/100
-        // perceived brightness near the zoom=1 baseline.
-        const float  zoom_exposure_scale = (zoom <= 1.5) ? 1.0f
-                                          : (float)(1.0 / std::pow(zoom, 0.65));
-        const float  effective_exposure = app.view().exposure * zoom_exposure_scale;
-
-        if (u_max_ >= 0)        glUniform3ui(u_max_, h_max[0], h_max[1], h_max[2]);
-        if (u_exposure_ >= 0)   glUniform1f(u_exposure_, effective_exposure);
-        if (u_gamma_ >= 0)      glUniform1f(u_gamma_, app.view().gamma);
-        if (u_nebulabrot_ >= 0) glUniform1i(u_nebulabrot_, app.view().palette);
-        if (u_norm_floor_ >= 0) glUniform1f(u_norm_floor_, 15.0f);
-    }
-
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);

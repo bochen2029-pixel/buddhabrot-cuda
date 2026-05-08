@@ -489,10 +489,94 @@ void launch_mh(const LaunchParams& p, MHChainState* d_chains, int n_chains) {
 }
 
 void reduce_max(const unsigned int* d_hist, int width, int height, unsigned int* d_max3) {
-    // Max values are kept by the kernel via atomicMax, stored at the tail of
-    // d_hist starting at index (W*H*4). Copy the three R/G/B max u32s out.
     cudaMemcpy(d_max3, d_hist + (size_t)width * height * 4, sizeof(unsigned int) * 3,
                cudaMemcpyDeviceToDevice);
+}
+
+// ---------- CUDA-side tone-map (replaces the GLSL fragment shader) ----------
+
+namespace {
+
+__global__ void k_tonemap(
+    const unsigned int* __restrict__ hist,
+    float* __restrict__ out,
+    int W, int H,
+    float ref_r, float ref_g, float ref_b,
+    float exposure, float gamma
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    int idx = (y * W + x) * 4;
+    float r = (float)hist[idx + 0] * exposure;
+    float g = (float)hist[idx + 1] * exposure;
+    float b = (float)hist[idx + 2] * exposure;
+    float tr = fminf(fmaxf(r / ref_r, 0.0f), 1.0f);
+    float tg = fminf(fmaxf(g / ref_g, 0.0f), 1.0f);
+    float tb = fminf(fmaxf(b / ref_b, 0.0f), 1.0f);
+    // Reference tone curve: 1 - (1 - t)^gamma.
+    float cr = 1.0f - powf(1.0f - tr, gamma);
+    float cg = 1.0f - powf(1.0f - tg, gamma);
+    float cb = 1.0f - powf(1.0f - tb, gamma);
+    int oi = idx;  // float4 output, same stride
+    out[oi + 0] = cr;
+    out[oi + 1] = cg;
+    out[oi + 2] = cb;
+    out[oi + 3] = 1.0f;
+}
+
+__global__ void k_float4_to_rgba8(
+    const float* __restrict__ in,
+    unsigned int* __restrict__ out,    // packed RGBA8 in u32-per-pixel
+    int W, int H
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    int i = y * W + x;
+    int fi = i * 4;
+    unsigned int r = (unsigned int)fminf(fmaxf(in[fi + 0] * 255.0f + 0.5f, 0.0f), 255.0f);
+    unsigned int g = (unsigned int)fminf(fmaxf(in[fi + 1] * 255.0f + 0.5f, 0.0f), 255.0f);
+    unsigned int b = (unsigned int)fminf(fmaxf(in[fi + 2] * 255.0f + 0.5f, 0.0f), 255.0f);
+    unsigned int a = 255u;
+    out[i] = r | (g << 8) | (b << 16) | (a << 24);
+}
+
+}  // namespace
+
+void launch_tonemap_to_float4(const TonemapParams& p) {
+    // Hybrid normalisation: blend per-channel max with shared (max of all three)
+    // based on caller-supplied use_shared_max factor in [0, 1]:
+    //   0 → pure per-channel (matches reference; natural emergent colour)
+    //   1 → pure shared scalar (kills R-channel dominance at zoom)
+    // The renderer picks a value as a function of zoom — small at zoom=1 to
+    // preserve the blue-teal natural tint, large at deep zoom to stop R from
+    // turning the image yellow-banana when MH chains find long orbits.
+    float floor_v = p.norm_floor > 0.0f ? p.norm_floor : 1.0f;
+    unsigned int gm = p.max_r;
+    if (p.max_g > gm) gm = p.max_g;
+    if (p.max_b > gm) gm = p.max_b;
+    float gmv = fmaxf((float)gm, floor_v);
+    float per_r = fmaxf((float)p.max_r, floor_v);
+    float per_g = fmaxf((float)p.max_g, floor_v);
+    float per_b = fmaxf((float)p.max_b, floor_v);
+    float t = (float)p.use_shared_max;   // [0, 1] blend factor (caller sets it)
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float ref_r = per_r * (1.0f - t) + gmv * t;
+    float ref_g = per_g * (1.0f - t) + gmv * t;
+    float ref_b = per_b * (1.0f - t) + gmv * t;
+    dim3 block(16, 16);
+    dim3 grid((p.width + block.x - 1) / block.x, (p.height + block.y - 1) / block.y);
+    k_tonemap<<<grid, block>>>(p.d_hist, p.d_out, p.width, p.height,
+                                ref_r, ref_g, ref_b, p.exposure, p.gamma);
+}
+
+void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
+                            int width, int height) {
+    dim3 block(16, 16);
+    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    k_float4_to_rgba8<<<grid, block>>>(d_in, d_out_rgba8, width, height);
 }
 
 double last_kernel_ms() { return g_last_ms; }

@@ -27,6 +27,17 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 find_package(CUDAToolkit REQUIRED)
 
+# ---------- NVIDIA OptiX SDK 9.1 (header-only, dispatched at runtime) ----------
+set(OPTIX_INCLUDE_DIR "C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.1.0/include"
+    CACHE PATH "OptiX SDK include directory")
+if(NOT EXISTS "${OPTIX_INCLUDE_DIR}/optix.h")
+    message(WARNING "OptiX SDK headers not found at ${OPTIX_INCLUDE_DIR}; denoiser will be disabled.")
+    set(BUDDHABROT_HAS_OPTIX OFF)
+else()
+    set(BUDDHABROT_HAS_OPTIX ON)
+    message(STATUS "Found OptiX SDK at ${OPTIX_INCLUDE_DIR}")
+endif()
+
 add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX)
 
 include(FetchContent)
@@ -91,13 +102,23 @@ target_compile_options(imgui PRIVATE
 )
 
 # ---------- buddhabrot executable ----------
-add_executable(buddhabrot
+set(BUDDHABROT_SOURCES
     src/main.cpp
     src/app.cpp
     src/renderer.cpp
     src/ui.cpp
     src/buddhabrot.cu
 )
+if(BUDDHABROT_HAS_OPTIX)
+    list(APPEND BUDDHABROT_SOURCES src/denoiser.cu)
+endif()
+
+add_executable(buddhabrot ${BUDDHABROT_SOURCES})
+
+if(BUDDHABROT_HAS_OPTIX)
+    target_compile_definitions(buddhabrot PRIVATE BUDDHABROT_HAS_OPTIX=1)
+    target_include_directories(buddhabrot PRIVATE ${OPTIX_INCLUDE_DIR})
+endif()
 
 target_include_directories(buddhabrot PRIVATE
     src

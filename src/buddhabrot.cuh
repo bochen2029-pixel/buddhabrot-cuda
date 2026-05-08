@@ -59,6 +59,28 @@ void          launch_mh(const LaunchParams& p, MHChainState* d_chains, int n_cha
 // Find max value in each channel (parallel reduction). Returns into d_max3 as uint.
 void          reduce_max(const unsigned int* d_hist, int width, int height, unsigned int* d_max3);
 
+// CUDA-side tone-map: read uint32 RGBA histogram, apply `1 - (1-t)^gamma`
+// using a SHARED max (max of R/G/B maxes) so colour ratios per pixel are
+// preserved across zoom — fixes the yellow-banana hue drift caused by
+// per-channel-max ratio inversions at zoom. Writes float4 RGB(1.0) into d_out.
+struct TonemapParams {
+    const unsigned int* d_hist;
+    float* d_out;              // float4 output (RGBA, alpha=1)
+    int    width;
+    int    height;
+    unsigned int max_r, max_g, max_b;   // from reduce_max, used to derive shared scalar
+    float  exposure;
+    float  gamma;
+    float  norm_floor;
+    float  use_shared_max;     // [0,1] blend: 0 = per-channel (zoom=1 baseline), 1 = shared scalar (zoom-stable)
+};
+void launch_tonemap_to_float4(const TonemapParams& p);
+
+// Convert float4 [0,1] image → packed RGBA8 in a uint32-stride buffer suitable
+// for upload as GL_RGBA8 via glTexSubImage2D / PBO.
+void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
+                            int width, int height);
+
 // Util
 double last_kernel_ms();
 
