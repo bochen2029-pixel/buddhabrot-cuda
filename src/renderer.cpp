@@ -16,6 +16,7 @@
 
 #include "app.h"
 #include "buddhabrot.cuh"
+#include "perturbation.cuh"
 #if defined(BUDDHABROT_HAS_OPTIX)
 #include "denoiser.cuh"
 #endif
@@ -165,6 +166,16 @@ bool Renderer::create_hist_resources(int w, int h) {
 
     chain_count_ = 1 << 16;
     d_chains_ = buddhabrot::alloc_chains(chain_count_);
+
+    // Perturbation-theoretic deep-zoom infrastructure.
+    // Reference orbit capacity = 1 M iterations (~16 MB on GPU, fits L2 cache
+    // on Ada/Hopper). 16K chains is a modest budget — each chain runs a long
+    // Delta orbit per launch.
+    d_pt_ref_orbit_   = buddhabrot::alloc_ref_orbit(1'000'000);
+    pt_chain_count_   = 1 << 14;
+    d_pt_chains_      = buddhabrot::alloc_pt_chains(pt_chain_count_);
+    pt_chains_inited_ = false;
+
     return d_hist_ != nullptr;
 }
 
@@ -188,6 +199,15 @@ void Renderer::destroy_hist_resources() {
     if (d_chains_) {
         buddhabrot::free_chains(static_cast<buddhabrot::MHChainState*>(d_chains_));
         d_chains_ = nullptr;
+    }
+    if (d_pt_ref_orbit_) {
+        buddhabrot::free_ref_orbit(static_cast<buddhabrot::RefOrbit*>(d_pt_ref_orbit_));
+        d_pt_ref_orbit_ = nullptr;
+    }
+    if (d_pt_chains_) {
+        buddhabrot::free_pt_chains(static_cast<buddhabrot::PtChainState*>(d_pt_chains_));
+        d_pt_chains_ = nullptr;
+        pt_chains_inited_ = false;
     }
     if (d_tonemap_)  { cudaFree(d_tonemap_);  d_tonemap_ = nullptr; }
     if (d_denoised_) { cudaFree(d_denoised_); d_denoised_ = nullptr; }
@@ -269,6 +289,7 @@ void Renderer::launch_buddhabrot(App& app, void* hist_buffer) {
     if (view_changed) {
         zero_hist(static_cast<unsigned int*>(hist_buffer), hist_w_, hist_h_);
         chains_initialised = false;
+        pt_chains_inited_  = false;       // also re-seed perturbation chains
         total_orbits_ = 0;
     }
 
@@ -314,12 +335,126 @@ void Renderer::launch_buddhabrot(App& app, void* hist_buffer) {
 
     auto t_start = std::chrono::high_resolution_clock::now();
 
-    // Zoom level: 1.0 = default view (viewYSpan=4 → scale=2). At zoom>2 the
-    // uniform-disk kernel wastes most orbits on c-values that miss the viewport;
-    // mix in MH proportionally. At zoom=1 keep pure uniform — that's what
-    // matches the reference and looks great.
+    // Zoom level: 1.0 = default view (viewYSpan=4 → scale=2).
     const double default_scale = 2.0;
     const double zoom = default_scale / std::max(1e-12, v.scale);
+
+    // ===== Perturbation-theoretic deep-zoom (Phase 1+2) =====================
+    // Activates above pt_zoom_threshold_ (default 100x). Reference orbit
+    // computed on CPU in double; Delta iteration in float32 on GPU; chains
+    // are MCMC in delta-space. Below threshold the legacy uniform/MH path
+    // runs unchanged.
+    const bool pt_active = use_perturbation_
+                         && zoom >= pt_zoom_threshold_
+                         && d_pt_ref_orbit_ != nullptr
+                         && d_pt_chains_    != nullptr;
+
+    if (pt_active) {
+        auto* ref       = static_cast<buddhabrot::RefOrbit*>(d_pt_ref_orbit_);
+        auto* pt_chains = static_cast<buddhabrot::PtChainState*>(d_pt_chains_);
+
+        // Dynamic R/G/B caps scaled with sqrt(zoom). Heuristic per Gemini
+        // DeepThink consensus: orbit dwell to resolve structure at zoom Z
+        // is O(sqrt(Z)) for hyperbolic-cascade regions.
+        const int  base_r = 1000, base_g = 100, base_b = 10;
+        const double zsqrt = std::sqrt(zoom);
+        int dyn_r = (int)(base_r * std::max(1.0, zsqrt * 0.05));
+        int dyn_g = (int)(base_g * std::max(1.0, zsqrt * 0.05));
+        int dyn_b = (int)(base_b * std::max(1.0, zsqrt * 0.05));
+        if (dyn_r > ref->capacity) dyn_r = ref->capacity;
+        if (dyn_g > ref->capacity) dyn_g = ref->capacity;
+        if (dyn_b > ref->capacity) dyn_b = ref->capacity;
+
+        // Rebuild reference orbit on significant view drift.
+        const double dx_v = v.center_re - last_pt_view_cx_;
+        const double dy_v = v.center_im - last_pt_view_cy_;
+        const double scale_drift = std::abs(v.scale - last_pt_view_scale_)
+                                 / std::max(v.scale, last_pt_view_scale_ + 1e-300);
+        const bool   pan_drift   = (std::abs(dx_v) > v.scale * 0.5)
+                                 || (std::abs(dy_v) > v.scale * 0.5);
+        const bool   need_build  = (ref->n_iter == 0) || scale_drift > 0.05
+                                 || pan_drift || view_changed;
+        if (need_build) {
+            buddhabrot::build_ref_orbit(
+                ref,
+                v.center_re, v.center_im,
+                v.center_re, v.center_im,
+                v.scale,
+                dyn_r,
+                16.0f);
+            last_pt_view_cx_    = v.center_re;
+            last_pt_view_cy_    = v.center_im;
+            last_pt_view_scale_ = v.scale;
+            pt_chains_inited_   = false;
+        }
+
+        const float delta_radius = (float)(v.scale * 8.0);
+        if (!pt_chains_inited_ && ref->n_iter > 0) {
+            buddhabrot::init_pt_chains(
+                pt_chains, pt_chain_count_, ref,
+                hist_w_, hist_h_,
+                v.scale,
+                delta_radius,
+                p.rng_seed ^ 0xDECAFBADu,
+                dyn_r);
+            pt_chains_inited_ = true;
+        }
+
+        const float view_y_span = (float)(2.0 * v.scale);
+        const float view_aspect = (float)hist_w_ / (float)hist_h_;
+        const float rot         = 1.5707963267948966f;
+        const float cos_nr      = cosf(-rot), sin_nr = sinf(-rot);
+        const float sigma_small = (float)(v.scale * 0.005);
+        const float sigma_large = (float)(v.scale * 0.10);
+
+        buddhabrot::PtLaunchParams plp{};
+        plp.d_hist             = static_cast<unsigned int*>(hist_buffer);
+        plp.W                  = hist_w_;
+        plp.H                  = hist_h_;
+        plp.ref                = ref;
+        plp.d_chains           = pt_chains;
+        plp.n_chains           = pt_chain_count_;
+        plp.orbits_per_thread  = std::max(1, (int)(orbits_this_frame_ / pt_chain_count_));
+        plp.budget_r           = dyn_r;
+        plp.budget_g           = dyn_g;
+        plp.budget_b           = dyn_b;
+        plp.view_y_span        = view_y_span;
+        plp.view_aspect        = view_aspect;
+        plp.cos_neg_rot        = cos_nr;
+        plp.sin_neg_rot        = sin_nr;
+        plp.sigma_small        = sigma_small;
+        plp.sigma_large        = sigma_large;
+        plp.delta_radius       = delta_radius;
+        plp.glitch_threshold_sq = 1e-6f;
+        plp.seed               = p.rng_seed;
+        buddhabrot::launch_pt_step(plp);
+
+        cudaDeviceSynchronize();
+        auto t_end = std::chrono::high_resolution_clock::now();
+        double ms_pt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        last_compute_ms_ = ms_pt;
+        uint64_t did_pt = (uint64_t)plp.orbits_per_thread * (uint64_t)pt_chain_count_;
+        total_orbits_  += did_pt;
+        orbits_per_sec_ = ms_pt > 0.0 ? (uint64_t)(did_pt / (ms_pt / 1000.0)) : 0;
+        const double target_ms_pt = 12.0;
+        if (ms_pt > 0.0) {
+            double sc = target_ms_pt / ms_pt;
+            sc = std::clamp(sc, 0.5, 2.0);
+            orbits_this_frame_ = (uint64_t)((double)did_pt * sc);
+        }
+        orbits_this_frame_ = std::clamp<uint64_t>(orbits_this_frame_, 1ULL << 16, 1ULL << 27);
+
+        prev_cx = v.center_re;
+        prev_cy = v.center_im;
+        prev_scale = v.scale;
+        prev_palette = v.palette;
+        return;
+    }
+    // ===== End perturbation path ============================================
+
+    // Legacy path: uniform-disk + MH mix. At zoom>2 the uniform-disk kernel
+    // wastes most orbits on c-values that miss the viewport; mix in MH
+    // proportionally. At zoom=1 keep pure uniform.
     const float  uniform_frac = (zoom <= 2.0) ? 1.0f
                               : (zoom <= 10.0) ? 0.50f
                               : (zoom <= 50.0) ? 0.20f

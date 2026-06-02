@@ -111,6 +111,7 @@ set(BUDDHABROT_SOURCES
     src/renderer.cpp
     src/ui.cpp
     src/buddhabrot.cu
+    src/perturbation.cu
 )
 if(BUDDHABROT_HAS_OPTIX)
     list(APPEND BUDDHABROT_SOURCES src/denoiser.cu)

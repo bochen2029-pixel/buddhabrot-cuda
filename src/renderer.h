@@ -64,6 +64,19 @@ private:
     void* d_chains_ = nullptr;      // MH chain state
     int   chain_count_ = 0;
 
+    // Perturbation-theoretic deep-zoom (Phase 1+2). Activates automatically
+    // when zoom >= pt_zoom_threshold_; otherwise legacy uniform/MH path runs
+    // unchanged. See src/perturbation.{cuh,cu} for the math + kernels.
+    void*  d_pt_ref_orbit_  = nullptr;       // buddhabrot::RefOrbit*
+    void*  d_pt_chains_     = nullptr;       // buddhabrot::PtChainState*
+    int    pt_chain_count_  = 0;
+    bool   pt_chains_inited_ = false;
+    bool   use_perturbation_  = true;        // master toggle
+    double pt_zoom_threshold_ = 100.0;       // engage above this zoom
+    double last_pt_view_cx_    = 0.0;
+    double last_pt_view_cy_    = 0.0;
+    double last_pt_view_scale_ = 0.0;
+
     // CUDA tone-map + denoise pipeline buffers (replace the GLSL tone-map path).
     float*        d_tonemap_   = nullptr;  // float4 W*H — tone-mapped intensities in [0,1]
     float*        d_denoised_  = nullptr;  // float4 W*H — OptiX denoised result
@@ -88,6 +101,10 @@ private:
     void set_denoise_enabled(bool v) { denoise_enabled_ = v; }
     bool shared_max_norm() const { return shared_max_norm_; }
     void set_shared_max_norm(bool v) { shared_max_norm_ = v; }
+    bool use_perturbation() const { return use_perturbation_; }
+    void set_use_perturbation(bool v) { use_perturbation_ = v; }
+    double pt_zoom_threshold() const { return pt_zoom_threshold_; }
+    void   set_pt_zoom_threshold(double v) { pt_zoom_threshold_ = v; }
     private:
 
     // Tone-mapping uniforms (uniform locations cached)
