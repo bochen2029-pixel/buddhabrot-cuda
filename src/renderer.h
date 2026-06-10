@@ -1,9 +1,26 @@
 #pragma once
-// Renderer: owns the GL display pipeline and the CUDA kernel launches.
-// Compute writes to a CUDA-mapped float4 buffer that's also bound as an
-// OpenGL R32F-quad texture for the tone-map fragment shader to sample.
+// Renderer (v4): owns the GL display pipeline and the CUDA kernel launches.
+//
+// Two-stream architecture:
+//   stream_compute_  — accumulation batches, sized by autotune, free-running.
+//   stream_display_  — EQ stats -> tone map -> (optional denoise) -> RGBA8
+//                      pack -> PBO, every frame.
+// The display chain reads the histogram while the compute stream is writing
+// it; uint64 adds are individually atomic, so a frame just sees counts a few
+// milliseconds "younger" in some pixels — invisible for an accumulation
+// integral, and it buys complete decoupling: presentation never waits for
+// sampling. The CPU never calls cudaDeviceSynchronize in the frame loop;
+// batch timing comes from event queries one frame late.
+//
+// View changes do not flash black: the previous composite is kept as a
+// texture and reprojected under the new view transform while the fresh
+// histogram accumulates (crossfade ~0.35 s).
 
 #include <cstdint>
+#include <cuda_runtime.h>
+
+#include "buddhabrot.cuh"
+#include "guide.h"
 
 class App;
 
@@ -14,26 +31,39 @@ public:
     void resize(int fb_w, int fb_h);
     void render_frame(App& app);
 
-    // Headless fast path: run only the CUDA kernel (no PBO upload, no
-    // reduce_max, no GL drawing). Lets a high-res offline render spend its
-    // time on actual orbit sampling instead of per-frame display overhead.
+    // Headless fast path: accumulation only (synchronous, for steady
+    // progress accounting), then one display pass at the end.
     void run_compute_only(App& app);
-    // Pair with run_compute_only — does the PBO copy + reduce_max + GL quad
-    // draw using the current histogram. Call once at the end of the headless
-    // accumulation loop.
     void render_display_only(App& app);
 
-    // For UI overlay
-    double last_compute_ms() const { return last_compute_ms_; }
-    double last_present_ms() const { return last_present_ms_; }
+    // Stats for the UI overlay.
+    double   last_compute_ms() const { return last_compute_ms_; }
+    double   last_present_ms() const { return last_present_ms_; }
     uint64_t total_orbits()  const { return total_orbits_; }
     uint64_t orbits_this_frame() const { return orbits_this_frame_; }
     uint64_t orbits_per_sec()    const { return orbits_per_sec_; }
+    float    current_eq_strength() const { return last_eq_strength_; }
+    bool     ds_active() const { return ds_active_; }
+    float    alpha_view() const { return guide_.alpha_view(); }
+    float    alpha_global() const { return guide_.alpha_global(); }
+    float    mh_share() const { return mh_share_; }
+    float    b_estimate() const { return b_estimate_; }
 
-    // Headless mode: render the tone-mapped output into an off-screen FBO of
-    // the requested resolution rather than the default framebuffer (which on
-    // Windows is capped at desktop size even for invisible windows). Caller
-    // takes ownership of binding/unbinding via the public API.
+    // Settings.
+    bool  denoise_enabled() const { return denoise_enabled_; }
+    void  set_denoise_enabled(bool v) { denoise_enabled_ = v; }
+    bool  guide_enabled() const { return guide_.enabled(); }
+    void  set_guide_enabled(bool v) { guide_.set_enabled(v); }
+    bool  eq_auto() const { return eq_auto_; }
+    void  set_eq_auto(bool v) { eq_auto_ = v; }
+    float eq_strength() const { return eq_strength_; }
+    void  set_eq_strength(float v) { eq_strength_ = v; }
+    float eq_clip() const { return eq_clip_; }
+    void  set_eq_clip(float v) { eq_clip_ = v; }
+    bool  use_perturbation() const { return use_perturbation_; }
+    void  set_use_perturbation(bool v) { use_perturbation_ = v; }
+
+    // Headless off-screen output target.
     bool create_output_fbo(int w, int h);
     void destroy_output_fbo();
     unsigned int output_fbo() const { return output_fbo_; }
@@ -43,82 +73,104 @@ public:
 
 private:
     // GL
-    unsigned int program_ = 0;
+    unsigned int program_ = 0;          // composite shader (live + reprojected prev)
     unsigned int vao_ = 0;
-    unsigned int hist_tex_ = 0;
+    unsigned int hist_tex_ = 0;         // live tone-mapped RGBA8
+    unsigned int prev_tex_ = 0;         // snapshot of last composite (crossfade source)
+    unsigned int composite_tex_ = 0;    // this frame's composite target
+    unsigned int composite_fbo_ = 0;
     unsigned int hist_pbo_ = 0;
     void*        cuda_pbo_ = nullptr;
 
-    // Off-screen output target (headless / arbitrary-resolution renders).
+    // Off-screen output target (headless).
     unsigned int output_fbo_ = 0;
     unsigned int output_tex_ = 0;
     int output_w_ = 0;
     int output_h_ = 0;
 
-    // Sizes
     int hist_w_ = 0;
     int hist_h_ = 0;
 
-    // CUDA buffers
-    void* d_hist_ = nullptr;        // RGBA32UI histogram (orbit-step accumulation)
-    void* d_chains_ = nullptr;      // MH chain state
-    int   chain_count_ = 0;
+    // CUDA streams + events.
+    cudaStream_t stream_compute_ = nullptr;
+    cudaStream_t stream_display_ = nullptr;
+    static constexpr int kBatchSlots = 2;
+    struct Batch {
+        cudaEvent_t beg = nullptr, end = nullptr;
+        long long   orbits = 0;
+        bool        active = false;
+    };
+    Batch batches_[kBatchSlots];
+    int batch_head_ = 0;   // next slot to launch into
+    int batch_tail_ = 0;   // oldest in-flight slot
 
-    // Perturbation-theoretic deep-zoom (Phase 1+2). Activates automatically
-    // when zoom >= pt_zoom_threshold_; otherwise legacy uniform/MH path runs
-    // unchanged. See src/perturbation.{cuh,cu} for the math + kernels.
-    void*  d_pt_ref_orbit_  = nullptr;       // buddhabrot::RefOrbit*
-    void*  d_pt_chains_     = nullptr;       // buddhabrot::PtChainState*
-    int    pt_chain_count_  = 0;
-    bool   pt_chains_inited_ = false;
-    bool   use_perturbation_  = true;        // master toggle
-    double pt_zoom_threshold_ = 100.0;       // engage above this zoom
-    double last_pt_view_cx_    = 0.0;
-    double last_pt_view_cy_    = 0.0;
-    double last_pt_view_scale_ = 0.0;
+    // CUDA buffers.
+    unsigned long long* d_hist_ = nullptr;
+    float*        d_tonemap_  = nullptr;
+    float*        d_denoised_ = nullptr;
+    unsigned int* d_rgba8_    = nullptr;
+    unsigned int* d_eq_bins_  = nullptr;   // 3 * kEqBins u32
+    float*        d_eq_cdf_   = nullptr;   // 3 * kEqBins float (persistent)
+    float*        d_eq_stats_ = nullptr;   // 8 floats
 
-    // CUDA tone-map + denoise pipeline buffers (replace the GLSL tone-map path).
-    float*        d_tonemap_   = nullptr;  // float4 W*H — tone-mapped intensities in [0,1]
-    float*        d_denoised_  = nullptr;  // float4 W*H — OptiX denoised result
-    unsigned int* d_rgba8_     = nullptr;  // packed RGBA8, W*H u32 — uploaded to display tex
-    unsigned int* d_max3_      = nullptr;  // 3 u32 — R/G/B max values from reduce_max
-    bool          denoise_enabled_ = true;
-    bool          shared_max_norm_ = true;
+    buddhabrot::GuideMaps guide_;
+    bool guide_ready_ = false;
 
-    // Sampling auto-tune
-    uint64_t orbits_this_frame_ = 256 * 1024;
+    // Metropolis miner (deep zoom): chains, crossing ring, b-estimate stats.
+    buddhabrot::MhChain* d_mh_chains_ = nullptr;
+    double2*             d_ring_      = nullptr;
+    unsigned int*        d_ring_meta_ = nullptr;
+    unsigned long long*  d_mh_stats_  = nullptr;
+    unsigned long long*  h_mh_stats_  = nullptr;   // pinned mirror, 2 entries
+    float*               h_eq_stats_  = nullptr;   // pinned mirror, 8 floats
+    cudaEvent_t mh_stats_done_   = nullptr;
+    bool     mh_stats_pending_   = false;
+    uint32_t mh_stats_epoch_     = 0;
+    int      mh_stats_cooldown_  = 0;
+    float    b_estimate_ = 0.0f;
+    uint32_t view_epoch_ = 1;
+    float    mh_share_   = 0.0f;
+
+    // Settings.
+    bool  denoise_enabled_ = false;   // interactive default off; headless turns it on
+    bool  eq_auto_     = true;
+    float eq_strength_ = 1.0f;        // manual value when !eq_auto_
+    float eq_clip_     = 4.0f;
+    bool  use_perturbation_ = false;  // parked: see BUILD_LOG 2026-06-10
+
+    // Frame state.
+    bool   eq_reset_pending_ = true;
+    double prev_cx_ = 1e300, prev_cy_ = 1e300, prev_scale_ = 1e300;
+    double displayed_cx_ = 0.0, displayed_cy_ = 0.0, displayed_scale_ = 2.0;
+    bool   have_display_ = false;
+    float  crossfade_ = 0.0f;
+    bool   have_prev_ = false;
+    double prev_view_cx_ = 0.0, prev_view_cy_ = 0.0, prev_view_scale_ = 2.0;
+    double last_frame_time_ = 0.0;
+    double last_view_change_time_ = -1e9;
+    float  last_eq_strength_ = 0.0f;
+    bool   ds_active_ = false;
+
+    // Sampling autotune.
+    uint64_t orbits_this_frame_ = 1ull << 20;
     uint64_t orbits_per_sec_    = 0;
     uint64_t total_orbits_      = 0;
 
-    // Timing
     double last_compute_ms_ = 0.0;
     double last_present_ms_ = 0.0;
-    float  last_max_[3] = { 1.f, 1.f, 1.f };
 
-    public:
-    const float* last_max() const { return last_max_; }
-    bool denoise_enabled() const { return denoise_enabled_; }
-    void set_denoise_enabled(bool v) { denoise_enabled_ = v; }
-    bool shared_max_norm() const { return shared_max_norm_; }
-    void set_shared_max_norm(bool v) { shared_max_norm_ = v; }
-    bool use_perturbation() const { return use_perturbation_; }
-    void set_use_perturbation(bool v) { use_perturbation_ = v; }
-    double pt_zoom_threshold() const { return pt_zoom_threshold_; }
-    void   set_pt_zoom_threshold(double v) { pt_zoom_threshold_ = v; }
-    private:
+    // GL uniforms.
+    int u_live_ = -1, u_prev_ = -1, u_fade_ = -1, u_scale_ = -1, u_offset_ = -1;
 
-    // Tone-mapping uniforms (uniform locations cached)
-    int u_max_ = -1;
-    int u_exposure_ = -1;
-    int u_gamma_ = -1;
-    int u_nebulabrot_ = -1;
-    int u_norm_floor_ = -1;
-    int u_color_balance_ = -1;
-
-    // Internals
     bool create_program();
     bool create_geometry();
     bool create_hist_resources(int w, int h);
     void destroy_hist_resources();
-    void launch_buddhabrot(App& app, void* hist_buffer);
+
+    void handle_view_change(const App& app);
+    void pump_batches(App& app, double zoom, bool synchronous);
+    void pump_mh_stats(double zoom);
+    void run_display_chain(App& app, double zoom, bool fresh_stats);
+    void upload_and_draw(App& app, bool composite_to_screen);
+    buddhabrot::SampleParams make_sample_params(const App& app, double zoom) const;
 };

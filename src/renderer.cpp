@@ -7,21 +7,23 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <random>
-#include <sstream>
-#include <string>
 
 #include "app.h"
 #include "buddhabrot.cuh"
-#include "perturbation.cuh"
 #if defined(BUDDHABROT_HAS_OPTIX)
 #include "denoiser.cuh"
 #endif
 
 namespace {
+
+double now_seconds() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+}
 
 const char* kVertSrc = R"GLSL(
 #version 460 core
@@ -36,14 +38,28 @@ void main() {
 }
 )GLSL";
 
+// Composite: live tone-mapped image over the previous composite, reprojected
+// under the new view transform (uv_old = 0.5 + (uv-0.5)*scale + offset).
+// While a fresh histogram accumulates after a zoom/pan, the user sees the
+// old image sliding/scaling into place instead of a black flash.
 const char* kFragSrc = R"GLSL(
 #version 460 core
 in vec2 v_uv;
-uniform sampler2D u_image;       // RGBA8 already-tone-mapped (and optionally denoised) image
+uniform sampler2D u_live;
+uniform sampler2D u_prev;
+uniform float u_fade;       // 0 = live only
+uniform float u_scale;      // s_new / s_old
+uniform vec2  u_offset;
 out vec4 fragColor;
 
 void main() {
-    fragColor = texture(u_image, v_uv);
+    vec3 live = texture(u_live, v_uv).rgb;
+    vec2 uvp = vec2(0.5) + (v_uv - vec2(0.5)) * u_scale + u_offset;
+    float inside = step(0.0, uvp.x) * step(uvp.x, 1.0)
+                 * step(0.0, uvp.y) * step(uvp.y, 1.0);
+    vec3 prev = texture(u_prev, clamp(uvp, vec2(0.0), vec2(1.0))).rgb;
+    float w = u_fade * inside;
+    fragColor = vec4(mix(live, prev, w), 1.0);
 }
 )GLSL";
 
@@ -84,6 +100,21 @@ GLuint link(GLuint vs, GLuint fs) {
     return p;
 }
 
+GLuint make_rgba8_tex(int w, int h) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return tex;
+}
+
+std::mt19937 g_rng{ 42 };
+
 }  // namespace
 
 bool Renderer::create_program() {
@@ -96,11 +127,11 @@ bool Renderer::create_program() {
     glDeleteShader(fs);
     if (!program_) return false;
 
-    u_max_         = glGetUniformLocation(program_, "u_max");
-    u_exposure_    = glGetUniformLocation(program_, "u_exposure");
-    u_gamma_       = glGetUniformLocation(program_, "u_gamma");
-    u_nebulabrot_  = glGetUniformLocation(program_, "u_palette");
-    u_norm_floor_  = glGetUniformLocation(program_, "u_norm_floor");
+    u_live_   = glGetUniformLocation(program_, "u_live");
+    u_prev_   = glGetUniformLocation(program_, "u_prev");
+    u_fade_   = glGetUniformLocation(program_, "u_fade");
+    u_scale_  = glGetUniformLocation(program_, "u_scale");
+    u_offset_ = glGetUniformLocation(program_, "u_offset");
     return true;
 }
 
@@ -113,27 +144,24 @@ bool Renderer::create_hist_resources(int w, int h) {
     hist_w_ = w;
     hist_h_ = h;
 
-    // GL texture (RGBA32UI integer-valued — uintegers don't support linear filtering,
-    // so we use GL_NEAREST). The tone-map shader does its own log/smoothstep curve
-    // and 1080p+ pixel density makes the lack of bilinear inconsequential.
-    glGenTextures(1, &hist_tex_);
-    glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    // Display texture is now plain RGBA8 — the CUDA tone-map + (optional)
-    // OptiX denoise + float4→RGBA8 chain produces final pixels and we just
-    // pass them through a trivial fragment shader.
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    hist_tex_      = make_rgba8_tex(w, h);
+    prev_tex_      = make_rgba8_tex(w, h);
+    composite_tex_ = make_rgba8_tex(w, h);
 
-    // PBO sized for RGBA8 transfers (one byte per channel × 4 channels = 4 bytes/pixel).
+    glGenFramebuffers(1, &composite_fbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, composite_fbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, composite_tex_, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        std::fprintf(stderr, "[renderer] composite FBO incomplete\n");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return false;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
     glGenBuffers(1, &hist_pbo_);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, hist_pbo_);
-    glBufferData(GL_PIXEL_UNPACK_BUFFER,
-                 (GLsizeiptr)w * h * 4,
-                 nullptr, GL_DYNAMIC_DRAW);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)w * h * 4, nullptr, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
     cudaGraphicsResource* res = nullptr;
@@ -145,36 +173,34 @@ bool Renderer::create_hist_resources(int w, int h) {
     }
     cuda_pbo_ = res;
 
-    // Persistent histogram in CUDA memory.
-    d_hist_ = static_cast<void*>(buddhabrot::alloc_hist(w, h));
+    d_hist_ = buddhabrot::alloc_hist(w, h);
 
-    // CUDA tone-map / denoise pipeline buffers.
     cudaMalloc(reinterpret_cast<void**>(&d_tonemap_),  (size_t)w * h * sizeof(float) * 4);
     cudaMalloc(reinterpret_cast<void**>(&d_denoised_), (size_t)w * h * sizeof(float) * 4);
     cudaMalloc(reinterpret_cast<void**>(&d_rgba8_),    (size_t)w * h * sizeof(unsigned int));
-    cudaMalloc(reinterpret_cast<void**>(&d_max3_),     sizeof(unsigned int) * 3);
+    cudaMalloc(reinterpret_cast<void**>(&d_eq_bins_),  3 * buddhabrot::kEqBins * sizeof(unsigned int));
+    cudaMalloc(reinterpret_cast<void**>(&d_eq_cdf_),   3 * buddhabrot::kEqBins * sizeof(float));
+    cudaMalloc(reinterpret_cast<void**>(&d_eq_stats_), 8 * sizeof(float));
+    cudaMemset(d_eq_bins_, 0, 3 * buddhabrot::kEqBins * sizeof(unsigned int));
+    cudaMemset(d_eq_cdf_,  0, 3 * buddhabrot::kEqBins * sizeof(float));
+    {
+        float init_stats[8] = { 1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        cudaMemcpy(d_eq_stats_, init_stats, sizeof(init_stats), cudaMemcpyHostToDevice);
+    }
 
 #if defined(BUDDHABROT_HAS_OPTIX)
-    if (denoise_enabled_) {
-        if (!denoiser::init(w, h)) {
-            std::fprintf(stderr, "[renderer] denoiser unavailable: %s — disabling\n",
-                         denoiser::last_error());
-            denoise_enabled_ = false;
-        }
+    // The denoiser context is created lazily on first use; init here only
+    // sizes its buffers so toggling it at runtime is instant.
+    if (!denoiser::init(w, h)) {
+        std::fprintf(stderr, "[renderer] denoiser unavailable: %s\n", denoiser::last_error());
     }
 #endif
 
-    chain_count_ = 1 << 16;
-    d_chains_ = buddhabrot::alloc_chains(chain_count_);
-
-    // Perturbation-theoretic deep-zoom infrastructure.
-    // Reference orbit capacity = 1 M iterations (~16 MB on GPU, fits L2 cache
-    // on Ada/Hopper). 16K chains is a modest budget — each chain runs a long
-    // Delta orbit per launch.
-    d_pt_ref_orbit_   = buddhabrot::alloc_ref_orbit(1'000'000);
-    pt_chain_count_   = 1 << 14;
-    d_pt_chains_      = buddhabrot::alloc_pt_chains(pt_chain_count_);
-    pt_chains_inited_ = false;
+    eq_reset_pending_ = true;
+    have_display_ = false;
+    have_prev_ = false;
+    crossfade_ = 0.0f;
+    prev_cx_ = prev_cy_ = prev_scale_ = 1e300;   // force view-change path once
 
     return d_hist_ != nullptr;
 }
@@ -184,47 +210,74 @@ void Renderer::destroy_hist_resources() {
         cudaGraphicsUnregisterResource(static_cast<cudaGraphicsResource*>(cuda_pbo_));
         cuda_pbo_ = nullptr;
     }
-    if (hist_pbo_) {
-        glDeleteBuffers(1, &hist_pbo_);
-        hist_pbo_ = 0;
-    }
-    if (hist_tex_) {
-        glDeleteTextures(1, &hist_tex_);
-        hist_tex_ = 0;
-    }
-    if (d_hist_) {
-        buddhabrot::free_hist(static_cast<unsigned int*>(d_hist_));
-        d_hist_ = nullptr;
-    }
-    if (d_chains_) {
-        buddhabrot::free_chains(static_cast<buddhabrot::MHChainState*>(d_chains_));
-        d_chains_ = nullptr;
-    }
-    if (d_pt_ref_orbit_) {
-        buddhabrot::free_ref_orbit(static_cast<buddhabrot::RefOrbit*>(d_pt_ref_orbit_));
-        d_pt_ref_orbit_ = nullptr;
-    }
-    if (d_pt_chains_) {
-        buddhabrot::free_pt_chains(static_cast<buddhabrot::PtChainState*>(d_pt_chains_));
-        d_pt_chains_ = nullptr;
-        pt_chains_inited_ = false;
-    }
+    if (hist_pbo_)      { glDeleteBuffers(1, &hist_pbo_); hist_pbo_ = 0; }
+    if (composite_fbo_) { glDeleteFramebuffers(1, &composite_fbo_); composite_fbo_ = 0; }
+    if (hist_tex_)      { glDeleteTextures(1, &hist_tex_); hist_tex_ = 0; }
+    if (prev_tex_)      { glDeleteTextures(1, &prev_tex_); prev_tex_ = 0; }
+    if (composite_tex_) { glDeleteTextures(1, &composite_tex_); composite_tex_ = 0; }
+    if (d_hist_)     { buddhabrot::free_hist(d_hist_); d_hist_ = nullptr; }
     if (d_tonemap_)  { cudaFree(d_tonemap_);  d_tonemap_ = nullptr; }
     if (d_denoised_) { cudaFree(d_denoised_); d_denoised_ = nullptr; }
     if (d_rgba8_)    { cudaFree(d_rgba8_);    d_rgba8_ = nullptr; }
-    if (d_max3_)     { cudaFree(d_max3_);     d_max3_ = nullptr; }
+    if (d_eq_bins_)  { cudaFree(d_eq_bins_);  d_eq_bins_ = nullptr; }
+    if (d_eq_cdf_)   { cudaFree(d_eq_cdf_);   d_eq_cdf_ = nullptr; }
+    if (d_eq_stats_) { cudaFree(d_eq_stats_); d_eq_stats_ = nullptr; }
 }
 
 bool Renderer::init(int fb_w, int fb_h) {
     if (!create_program()) return false;
     if (!create_geometry()) return false;
+
+    int prio_lo = 0, prio_hi = 0;
+    cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+    cudaStreamCreateWithPriority(&stream_compute_, cudaStreamNonBlocking, prio_lo);
+    cudaStreamCreateWithPriority(&stream_display_, cudaStreamNonBlocking, prio_hi);
+    for (auto& b : batches_) {
+        cudaEventCreate(&b.beg);
+        cudaEventCreate(&b.end);
+        b.active = false;
+    }
+
     if (!create_hist_resources(fb_w, fb_h)) return false;
+
+    guide_ready_ = guide_.init();
+    if (!guide_ready_) guide_.set_enabled(false);
+
+    d_mh_chains_ = buddhabrot::alloc_mh_chains();
+    d_ring_      = buddhabrot::alloc_ring();
+    d_ring_meta_ = buddhabrot::alloc_ring_meta();
+    d_mh_stats_  = buddhabrot::alloc_mh_stats();
+    cudaHostAlloc((void**)&h_mh_stats_, 2 * sizeof(unsigned long long),
+                  cudaHostAllocDefault);
+    cudaHostAlloc((void**)&h_eq_stats_, 8 * sizeof(float), cudaHostAllocDefault);
+    if (h_eq_stats_) std::memset(h_eq_stats_, 0, 8 * sizeof(float));
+    cudaEventCreateWithFlags(&mh_stats_done_, cudaEventDisableTiming);
+
+    last_frame_time_ = now_seconds();
     return true;
 }
 
 void Renderer::shutdown() {
+    cudaDeviceSynchronize();
+    guide_.shutdown();
+    buddhabrot::free_mh_chains(d_mh_chains_); d_mh_chains_ = nullptr;
+    buddhabrot::free_ring(d_ring_);           d_ring_ = nullptr;
+    buddhabrot::free_ring_meta(d_ring_meta_); d_ring_meta_ = nullptr;
+    buddhabrot::free_mh_stats(d_mh_stats_);   d_mh_stats_ = nullptr;
+    if (h_mh_stats_) { cudaFreeHost(h_mh_stats_); h_mh_stats_ = nullptr; }
+    if (h_eq_stats_) { cudaFreeHost(h_eq_stats_); h_eq_stats_ = nullptr; }
+    if (mh_stats_done_) { cudaEventDestroy(mh_stats_done_); mh_stats_done_ = nullptr; }
     destroy_hist_resources();
     destroy_output_fbo();
+#if defined(BUDDHABROT_HAS_OPTIX)
+    denoiser::shutdown();
+#endif
+    for (auto& b : batches_) {
+        if (b.beg) { cudaEventDestroy(b.beg); b.beg = nullptr; }
+        if (b.end) { cudaEventDestroy(b.end); b.end = nullptr; }
+    }
+    if (stream_compute_) { cudaStreamDestroy(stream_compute_); stream_compute_ = nullptr; }
+    if (stream_display_) { cudaStreamDestroy(stream_display_); stream_display_ = nullptr; }
     if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
     if (program_) { glDeleteProgram(program_); program_ = 0; }
 }
@@ -266,404 +319,304 @@ void Renderer::destroy_output_fbo() {
 
 void Renderer::resize(int fb_w, int fb_h) {
     if (fb_w == hist_w_ && fb_h == hist_h_) return;
+    cudaDeviceSynchronize();
+    for (auto& b : batches_) b.active = false;
+    batch_head_ = batch_tail_ = 0;
     destroy_hist_resources();
     create_hist_resources(fb_w, fb_h);
+#if defined(BUDDHABROT_HAS_OPTIX)
+    denoiser::resize(fb_w, fb_h);
+#endif
 }
 
-void Renderer::launch_buddhabrot(App& app, void* hist_buffer) {
-    using namespace buddhabrot;
-    auto& v = app.view();
-
-    // If a view change just happened, zero the histogram and reseed MH chains.
-    static double prev_cx = 0, prev_cy = 0, prev_scale = 0;
-    static int    prev_palette = -1;
-    static bool   chains_initialised = false;
-    bool view_changed =
-        prev_cx != v.center_re || prev_cy != v.center_im ||
-        prev_scale != v.scale;
-    // Palette is display-side only (fragment-shader uniform); the histogram
-    // is the same data regardless of palette, so palette changes don't
-    // invalidate. We still track prev_palette so the UI can show recent change.
-    bool size_changed = false;  // resize already destroyed/recreated
-
-    if (view_changed) {
-        zero_hist(static_cast<unsigned int*>(hist_buffer), hist_w_, hist_h_);
-        chains_initialised = false;
-        pt_chains_inited_  = false;       // also re-seed perturbation chains
-        total_orbits_ = 0;
+buddhabrot::SampleParams Renderer::make_sample_params(const App& app, double zoom) const {
+    const ViewState& v = app.view();
+    buddhabrot::SampleParams sp{};
+    sp.d_hist = d_hist_;
+    sp.width = hist_w_;
+    sp.height = hist_h_;
+    sp.center_re = v.center_re;
+    sp.center_im = v.center_im;
+    sp.scale = v.scale;
+    // Reference budgets at home zoom; scaled up with depth. The orbits that
+    // cross a microscopic viewport are the long boundary-hugging ones — with
+    // a fixed cap of 1000 they get misclassified as interior and discarded,
+    // which is what starved deep zoom. sqrt scaling keeps cost sane.
+    {
+        const double m = std::clamp(std::sqrt(zoom / 100.0), 1.0, 32.0);
+        sp.budget_r = (int)(1000.0 * m);
+        sp.budget_g = (int)(100.0 * m);
+        sp.budget_b = (int)(10.0 * m);
     }
-
-    LaunchParams p{};
-    p.d_hist = static_cast<unsigned int*>(hist_buffer);
-    p.width = hist_w_;
-    p.height = hist_h_;
-    p.center_re = v.center_re;
-    p.center_im = v.center_im;
-    p.scale = v.scale;
-    // TheCymaera reference iteration caps. Override LaunchParams defaults
-    // explicitly so any future stale default doesn't leak through again.
-    p.budget_r = 1000;
-    p.budget_g = 100;
-    p.budget_b = 10;
-    // Nebulabrot palette: R uses the highest iter cap (long, boundary-tracing
-    // orbits — the figure's filaments), G mid, B short. At deep zoom we cut
-    // R and G caps because (a) orbits with et>5000 contribute mostly to
-    // pixels OUTSIDE the visible viewport (wasted iteration cost), and
-    // (b) shorter caps mean we can run more orbits per frame, which is the
-    // limiting resource at zoom.
-    // (TheCymaera defaults handled at the top of this function — no zoom-banded override)
-    p.nebulabrot = (v.palette == 0);
-    p.threads_per_block = 256;
-    p.blocks = 1024;
-    p.orbits_per_thread = (int)(orbits_this_frame_ / (p.blocks * p.threads_per_block));
-    if (p.orbits_per_thread < 1) p.orbits_per_thread = 1;
-
-    static std::mt19937 rng{42};
-    p.rng_seed = rng();
-
-    if (!chains_initialised) {
-        // Seed chains with the LARGEST budget so we accept long-orbit c-values
-        // (the boundary tracers that produce the filigreed structure). Init
-        // is a one-shot cost; the value of a good seed at deep zoom is huge.
-        init_chains(static_cast<MHChainState*>(d_chains_), chain_count_,
-                    p.rng_seed,
-                    v.center_re, v.center_im, v.scale,
-                    hist_w_, hist_h_,
-                    p.budget_r);
-        chains_initialised = true;
+    sp.total_samples = (long long)orbits_this_frame_;
+    sp.rng_seed = g_rng();
+    // Precision ladder: float32 orbits start mis-binning around 1e3..1e4 zoom
+    // (z is O(1), pixels are ~1e-7 of it). df64 carries ~2^-47, good to ~1e11.
+    sp.use_ds = v.scale < 1e-3;
+    sp.stream = stream_compute_;
+    if (guide_ready_ && guide_.enabled()) {
+        sp.alpha_uniform   = guide_.alpha_uniform();
+        sp.alpha_global    = guide_.alpha_global();
+        sp.alpha_view      = guide_.alpha_view();
+        sp.d_prob_global   = guide_.d_prob_global();
+        sp.d_alias_global  = guide_.d_alias_global();
+        sp.d_thresh_global = guide_.d_thresh_global();
+        sp.d_prob_view     = guide_.d_prob_view();
+        sp.d_alias_view    = guide_.d_alias_view();
+        sp.d_thresh_view   = guide_.d_thresh_view();
+        sp.d_cell_slot     = guide_.d_cell_slot();
+        sp.d_prob_sub      = guide_.d_prob_sub();
+        sp.d_alias_sub     = guide_.d_alias_sub();
+        sp.d_thresh_sub    = guide_.d_thresh_sub();
+        sp.d_sub_counts    = guide_.d_sub_counts();
+        sp.d_imap_global   = guide_.d_imap_global();
+        sp.d_imap_view     = guide_.d_imap_view();
+        if (zoom > 1.5) {
+            sp.d_ring      = d_ring_;
+            sp.d_ring_meta = d_ring_meta_;
+            sp.d_mh_stats  = d_mh_stats_;
+        }
     }
+    return sp;
+}
 
-    auto t_start = std::chrono::high_resolution_clock::now();
-
-    // Zoom level: 1.0 = default view (viewYSpan=4 → scale=2).
-    const double default_scale = 2.0;
-    const double zoom = default_scale / std::max(1e-12, v.scale);
-
-    // ===== Perturbation-theoretic deep-zoom (Phase 1+2) =====================
-    // Activates above pt_zoom_threshold_ (default 100x). Reference orbit
-    // computed on CPU in double; Delta iteration in float32 on GPU; chains
-    // are MCMC in delta-space. Below threshold the legacy uniform/MH path
-    // runs unchanged.
-    const bool pt_active = use_perturbation_
-                         && zoom >= pt_zoom_threshold_
-                         && d_pt_ref_orbit_ != nullptr
-                         && d_pt_chains_    != nullptr;
-
-    if (pt_active) {
-        auto* ref       = static_cast<buddhabrot::RefOrbit*>(d_pt_ref_orbit_);
-        auto* pt_chains = static_cast<buddhabrot::PtChainState*>(d_pt_chains_);
-
-        // Dynamic R/G/B caps scaled with sqrt(zoom). Heuristic per Gemini
-        // DeepThink consensus: orbit dwell to resolve structure at zoom Z
-        // is O(sqrt(Z)) for hyperbolic-cascade regions.
-        const int  base_r = 1000, base_g = 100, base_b = 10;
-        const double zsqrt = std::sqrt(zoom);
-        int dyn_r = (int)(base_r * std::max(1.0, zsqrt * 0.05));
-        int dyn_g = (int)(base_g * std::max(1.0, zsqrt * 0.05));
-        int dyn_b = (int)(base_b * std::max(1.0, zsqrt * 0.05));
-        if (dyn_r > ref->capacity) dyn_r = ref->capacity;
-        if (dyn_g > ref->capacity) dyn_g = ref->capacity;
-        if (dyn_b > ref->capacity) dyn_b = ref->capacity;
-
-        // Rebuild reference orbit on significant view drift.
-        const double dx_v = v.center_re - last_pt_view_cx_;
-        const double dy_v = v.center_im - last_pt_view_cy_;
-        const double scale_drift = std::abs(v.scale - last_pt_view_scale_)
-                                 / std::max(v.scale, last_pt_view_scale_ + 1e-300);
-        const bool   pan_drift   = (std::abs(dx_v) > v.scale * 0.5)
-                                 || (std::abs(dy_v) > v.scale * 0.5);
-        const bool   need_build  = (ref->n_iter == 0) || scale_drift > 0.05
-                                 || pan_drift || view_changed;
-        if (need_build) {
-            buddhabrot::build_ref_orbit(
-                ref,
-                v.center_re, v.center_im,
-                v.center_re, v.center_im,
-                v.scale,
-                dyn_r,
-                16.0f);
-            last_pt_view_cx_    = v.center_re;
-            last_pt_view_cy_    = v.center_im;
-            last_pt_view_scale_ = v.scale;
-            pt_chains_inited_   = false;
+void Renderer::pump_mh_stats(double zoom) {
+    // Non-blocking b-estimate refresh: sum(strict_hits*w)/sum(w) from the
+    // unbiased mixture stream, read back every ~15 frames.
+    if (mh_stats_pending_) {
+        if (cudaEventQuery(mh_stats_done_) == cudaSuccess) {
+#if defined(BUDDHABROT_DEBUG_STATS)
+            std::fprintf(stderr, "[mh-stats] hw=%llu w=%llu epoch=%u/%u\n",
+                         (unsigned long long)h_mh_stats_[0],
+                         (unsigned long long)h_mh_stats_[1],
+                         mh_stats_epoch_, view_epoch_);
+#endif
+            // b window: needs a sane weight volume (~64k proposal-equivalents)
+            // and at least a handful of crossings. EMA across windows; the
+            // device accumulators are reset each window so b tracks the view.
+            const double kS = (double)buddhabrot::kHistScale;
+            if (mh_stats_epoch_ == view_epoch_ &&
+                (double)h_mh_stats_[1] > kS * 65536.0 &&
+                (double)h_mh_stats_[0] > kS * 8.0) {
+                float b_window = (float)((double)h_mh_stats_[0] / (double)h_mh_stats_[1]);
+                b_estimate_ = b_estimate_ > 0.0f
+                            ? 0.7f * b_estimate_ + 0.3f * b_window
+                            : b_window;
+                cudaMemsetAsync(d_mh_stats_, 0, 2 * sizeof(unsigned long long),
+                                stream_compute_);
+            }
+            // Overflow guard: rank-based EQ display is invariant under a
+            // global halving, so this is visually a no-op.
+            float mx = std::max(h_eq_stats_[0], std::max(h_eq_stats_[1], h_eq_stats_[2]));
+            if (mx > 4.0e18f) {
+                buddhabrot::halve_hist(d_hist_, hist_w_, hist_h_, stream_compute_);
+            }
+            mh_stats_pending_ = false;
+            mh_stats_cooldown_ = 15;
         }
-
-        const float delta_radius = (float)(v.scale * 8.0);
-        if (!pt_chains_inited_ && ref->n_iter > 0) {
-            buddhabrot::init_pt_chains(
-                pt_chains, pt_chain_count_, ref,
-                hist_w_, hist_h_,
-                v.scale,
-                delta_radius,
-                p.rng_seed ^ 0xDECAFBADu,
-                dyn_r);
-            pt_chains_inited_ = true;
-        }
-
-        const float view_y_span = (float)(2.0 * v.scale);
-        const float view_aspect = (float)hist_w_ / (float)hist_h_;
-        const float rot         = 1.5707963267948966f;
-        const float cos_nr      = cosf(-rot), sin_nr = sinf(-rot);
-        const float sigma_small = (float)(v.scale * 0.005);
-        const float sigma_large = (float)(v.scale * 0.10);
-
-        buddhabrot::PtLaunchParams plp{};
-        plp.d_hist             = static_cast<unsigned int*>(hist_buffer);
-        plp.W                  = hist_w_;
-        plp.H                  = hist_h_;
-        plp.ref                = ref;
-        plp.d_chains           = pt_chains;
-        plp.n_chains           = pt_chain_count_;
-        plp.orbits_per_thread  = std::max(1, (int)(orbits_this_frame_ / pt_chain_count_));
-        plp.budget_r           = dyn_r;
-        plp.budget_g           = dyn_g;
-        plp.budget_b           = dyn_b;
-        plp.view_y_span        = view_y_span;
-        plp.view_aspect        = view_aspect;
-        plp.cos_neg_rot        = cos_nr;
-        plp.sin_neg_rot        = sin_nr;
-        plp.sigma_small        = sigma_small;
-        plp.sigma_large        = sigma_large;
-        plp.delta_radius       = delta_radius;
-        plp.glitch_threshold_sq = 1e-6f;
-        plp.seed               = p.rng_seed;
-        buddhabrot::launch_pt_step(plp);
-
-        cudaDeviceSynchronize();
-        auto t_end = std::chrono::high_resolution_clock::now();
-        double ms_pt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-        last_compute_ms_ = ms_pt;
-        uint64_t did_pt = (uint64_t)plp.orbits_per_thread * (uint64_t)pt_chain_count_;
-        total_orbits_  += did_pt;
-        orbits_per_sec_ = ms_pt > 0.0 ? (uint64_t)(did_pt / (ms_pt / 1000.0)) : 0;
-        const double target_ms_pt = 12.0;
-        if (ms_pt > 0.0) {
-            double sc = target_ms_pt / ms_pt;
-            sc = std::clamp(sc, 0.5, 2.0);
-            orbits_this_frame_ = (uint64_t)((double)did_pt * sc);
-        }
-        orbits_this_frame_ = std::clamp<uint64_t>(orbits_this_frame_, 1ULL << 16, 1ULL << 27);
-
-        prev_cx = v.center_re;
-        prev_cy = v.center_im;
-        prev_scale = v.scale;
-        prev_palette = v.palette;
         return;
     }
-    // ===== End perturbation path ============================================
-
-    // Legacy path: uniform-disk + MH mix. At zoom>2 the uniform-disk kernel
-    // wastes most orbits on c-values that miss the viewport; mix in MH
-    // proportionally. At zoom=1 keep pure uniform.
-    const float  uniform_frac = (zoom <= 2.0) ? 1.0f
-                              : (zoom <= 10.0) ? 0.50f
-                              : (zoom <= 50.0) ? 0.20f
-                              : 0.10f;
-
-    LaunchParams up = p;
-    up.orbits_per_thread = std::max(1, (int)(p.orbits_per_thread * uniform_frac));
-    if (up.orbits_per_thread > 0 && uniform_frac > 0.0f) {
-        launch_uniform(up);
-    }
-
-    if (uniform_frac < 1.0f) {
-        LaunchParams mp = p;
-        mp.threads_per_block = 256;
-        mp.blocks = (chain_count_ + mp.threads_per_block - 1) / mp.threads_per_block;
-        mp.orbits_per_thread = std::max(1, (int)(p.orbits_per_thread * (1.0f - uniform_frac)));
-        launch_mh(mp, static_cast<MHChainState*>(d_chains_), chain_count_);
-    }
-
-    cudaDeviceSynchronize();
-    auto t_end = std::chrono::high_resolution_clock::now();
-    double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-    last_compute_ms_ = ms;
-
-    uint64_t did = (uint64_t)p.orbits_per_thread * (uint64_t)p.blocks * (uint64_t)p.threads_per_block;
-    total_orbits_ += did;
-    orbits_per_sec_ = ms > 0.0 ? (uint64_t)(did / (ms / 1000.0)) : 0;
-
-    // Auto-tune the next frame's sample count to hold ~12 ms compute.
-    const double target_ms = 12.0;
-    if (ms > 0.0) {
-        double scale = target_ms / ms;
-        scale = std::clamp(scale, 0.5, 2.0);
-        orbits_this_frame_ = (uint64_t)((double)did * scale);
-    }
-    orbits_this_frame_ = std::clamp<uint64_t>(orbits_this_frame_, 1ULL << 16, 1ULL << 27);
-
-    prev_cx = v.center_re;
-    prev_cy = v.center_im;
-    prev_scale = v.scale;
-    prev_palette = v.palette;
+    if (zoom <= 1.5) return;
+    if (mh_stats_cooldown_-- > 0) return;
+    cudaMemcpyAsync(h_mh_stats_, d_mh_stats_, 2 * sizeof(unsigned long long),
+                    cudaMemcpyDeviceToHost, stream_compute_);
+    cudaMemcpyAsync(h_eq_stats_, d_eq_stats_, 8 * sizeof(float),
+                    cudaMemcpyDeviceToHost, stream_compute_);
+    cudaEventRecord(mh_stats_done_, stream_compute_);
+    mh_stats_epoch_ = view_epoch_;
+    mh_stats_pending_ = true;
 }
 
-void Renderer::run_compute_only(App& app) {
-    // CUDA-only: launch kernels into the persistent histogram. No PBO, no GL.
-    if (app.view().paused) return;
-    auto t_start = std::chrono::high_resolution_clock::now();
-    launch_buddhabrot(app, d_hist_);
-    cudaDeviceSynchronize();
-    auto t_end = std::chrono::high_resolution_clock::now();
-    last_compute_ms_ = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-}
+void Renderer::handle_view_change(const App& app) {
+    const ViewState& v = app.view();
+    const bool view_changed =
+        prev_cx_ != v.center_re || prev_cy_ != v.center_im || prev_scale_ != v.scale;
+    if (!view_changed) return;
 
-void Renderer::render_display_only(App& app) {
-    // CUDA tone-map → (optional OptiX denoise) → RGBA8 → PBO → texture → quad.
-    auto t0 = std::chrono::high_resolution_clock::now();
-
-    buddhabrot::reduce_max(static_cast<unsigned int*>(d_hist_), hist_w_, hist_h_, d_max3_);
-    unsigned int h_max[3] = {1u, 1u, 1u};
-    cudaMemcpy(h_max, d_max3_, sizeof(h_max), cudaMemcpyDeviceToHost);
-    for (int i = 0; i < 3; ++i) h_max[i] = std::max(h_max[i], 1u);
-    last_max_[0] = (float)h_max[0];
-    last_max_[1] = (float)h_max[1];
-    last_max_[2] = (float)h_max[2];
-    std::fprintf(stderr, "[display_only] R_max=%u G_max=%u B_max=%u\n",
-                 h_max[0], h_max[1], h_max[2]);
-
-    const double default_scale = 2.0;
-    const double zoom = default_scale / std::max(1e-12, app.view().scale);
-    const float zoom_exposure_scale = (zoom <= 1.5) ? 1.0f
-                                                    : (float)(1.0 / std::pow(zoom, 0.65));
-    const float effective_exposure = app.view().exposure * zoom_exposure_scale;
-
-    buddhabrot::TonemapParams tp{};
-    tp.d_hist = static_cast<unsigned int*>(d_hist_);
-    tp.d_out  = d_tonemap_;
-    tp.width  = hist_w_;
-    tp.height = hist_h_;
-    tp.max_r  = h_max[0];
-    tp.max_g  = h_max[1];
-    tp.max_b  = h_max[2];
-    tp.exposure   = effective_exposure;
-    tp.gamma      = app.view().gamma;
-    tp.norm_floor = 15.0f;
-    // Zoom-adaptive blend: at zoom≤2 use per-channel (preserves the natural
-    // blue/teal background tint); ramp toward shared-max as zoom increases so
-    // the R-dominance from MH-found long orbits doesn't yellow-banana the image.
-    {
-        float blend = (float)((zoom - 2.0) / 8.0);
-        if (blend < 0.0f) blend = 0.0f;
-        if (blend > 1.0f) blend = 1.0f;
-        tp.use_shared_max = shared_max_norm_ ? blend : 0.0f;
-    }
-    buddhabrot::launch_tonemap_to_float4(tp);
-
-    const float* display_floats = d_tonemap_;
-#if defined(BUDDHABROT_HAS_OPTIX)
-    if (denoise_enabled_ && denoiser::ready()) {
-        if (denoiser::denoise(d_tonemap_, d_denoised_)) {
-            display_floats = d_denoised_;
-        }
-    }
-#endif
-
-    buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_);
-
-    cudaGraphicsResource* res = static_cast<cudaGraphicsResource*>(cuda_pbo_);
-    cudaGraphicsMapResources(1, &res, 0);
-    void* dev_ptr = nullptr;
-    size_t mapped_size = 0;
-    cudaGraphicsResourceGetMappedPointer(&dev_ptr, &mapped_size, res);
-    cudaMemcpy(dev_ptr, d_rgba8_, (size_t)hist_w_ * hist_h_ * 4, cudaMemcpyDeviceToDevice);
-    cudaGraphicsUnmapResources(1, &res, 0);
-
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, hist_pbo_);
-    glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hist_w_, hist_h_,
-                    GL_RGBA, GL_UNSIGNED_BYTE, (void*)0);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-    if (output_fbo_) {
-        glBindFramebuffer(GL_FRAMEBUFFER, output_fbo_);
-        glViewport(0, 0, output_w_, output_h_);
-    } else {
+    if (have_display_) {
+        // The composite texture holds exactly what the user saw last frame —
+        // swap it into the "previous" slot and crossfade from it.
+        std::swap(composite_tex_, prev_tex_);
+        glBindFramebuffer(GL_FRAMEBUFFER, composite_fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, composite_tex_, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, hist_w_, hist_h_);
+        prev_view_cx_ = displayed_cx_;
+        prev_view_cy_ = displayed_cy_;
+        prev_view_scale_ = displayed_scale_;
+        crossfade_ = 1.0f;
+        have_prev_ = true;
     }
-    glClearColor(0.f, 0.f, 0.f, 1.f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glUseProgram(program_);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, hist_tex_);
-    glBindVertexArray(vao_);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindVertexArray(0);
-    if (output_fbo_) glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    auto t1 = std::chrono::high_resolution_clock::now();
-    last_present_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    // Zero on the compute stream: ordered after any in-flight batch (stream
+    // order), so a stale batch finishes into the old histogram and is then
+    // wiped. The display stream may read a partially-zeroed histogram for one
+    // frame — invisible, because the crossfade is at 1.0 exactly then.
+    buddhabrot::zero_hist(d_hist_, hist_w_, hist_h_, stream_compute_);
+    if (guide_ready_) guide_.on_view_change(stream_compute_);
+    // Miner state is per-view: new epoch (chains respawn lazily), empty ring,
+    // fresh b estimate.
+    view_epoch_++;
+    cudaMemsetAsync(d_ring_meta_, 0, 2 * sizeof(unsigned int), stream_compute_);
+    cudaMemsetAsync(d_mh_stats_, 0, 2 * sizeof(unsigned long long), stream_compute_);
+    b_estimate_ = 0.0f;
+    mh_share_ = 0.0f;
+    total_orbits_ = 0;
+    eq_reset_pending_ = true;
+    last_view_change_time_ = now_seconds();
+
+    prev_cx_ = v.center_re;
+    prev_cy_ = v.center_im;
+    prev_scale_ = v.scale;
 }
 
-void Renderer::render_frame(App& app) {
-    auto t0 = std::chrono::high_resolution_clock::now();
+void Renderer::pump_batches(App& app, double zoom, bool synchronous) {
+    if (app.view().paused) return;
 
-    // 1. CUDA buddhabrot kernel updates d_hist_ in place.
-    if (!app.view().paused) launch_buddhabrot(app, d_hist_);
+    auto account = [this](Batch& b, double target_ms) {
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, b.beg, b.end);
+        if (ms > 0.0f) {
+            last_compute_ms_ = ms;
+            orbits_per_sec_ = (uint64_t)((double)b.orbits / (ms / 1000.0));
+            double sc = std::clamp(target_ms / (double)ms, 0.5, 2.0);
+            orbits_this_frame_ = (uint64_t)((double)b.orbits * sc);
+            orbits_this_frame_ = std::clamp<uint64_t>(orbits_this_frame_, 1ull << 16, 1ull << 27);
+        }
+        total_orbits_ += b.orbits;
+        b.active = false;
+    };
 
-    // 2. reduce_max → R/G/B max u32s for tone-map normalisation.
-    buddhabrot::reduce_max(static_cast<unsigned int*>(d_hist_), hist_w_, hist_h_, d_max3_);
-    unsigned int h_max[3] = {1u, 1u, 1u};
-    cudaMemcpy(h_max, d_max3_, sizeof(h_max), cudaMemcpyDeviceToHost);
-    for (int i = 0; i < 3; ++i) h_max[i] = std::max(h_max[i], 1u);
-    last_max_[0] = (float)h_max[0];
-    last_max_[1] = (float)h_max[1];
-    last_max_[2] = (float)h_max[2];
+    // One unit of work = a mixture batch plus (at depth, once the b estimate
+    // is live) a Metropolis-miner batch taking share f of the orbit budget.
+    auto launch_work = [&](Batch& b) {
+        if (guide_ready_) guide_.update(stream_compute_, zoom);
+        pump_mh_stats(zoom);
+        buddhabrot::SampleParams sp = make_sample_params(app, zoom);
+        const bool mh_ready = b_estimate_ > 0.0f && zoom > 50.0
+                           && guide_ready_ && guide_.enabled();
+        const double f = mh_ready
+            ? std::clamp(0.2 + (zoom - 50.0) * (0.55 / 250.0), 0.2, 0.75)
+            : 0.0;
+        mh_share_ = (float)f;
+        sp.mis_share = (float)f;
+        sp.inv_b = (f > 0.0 && b_estimate_ > 0.0f) ? 1.0f / b_estimate_ : 0.0f;
+        const long long total = sp.total_samples;
+        sp.total_samples = (long long)((1.0 - f) * (double)total);
+        cudaEventRecord(b.beg, stream_compute_);
+        buddhabrot::launch_sample(sp);
+        if (f > 0.0) {
+            buddhabrot::MhParams mp{};
+            mp.sampler = sp;
+            mp.total_steps = total - sp.total_samples;
+            mp.epoch = view_epoch_;
+            mp.d_chains = d_mh_chains_;
+            mp.d_ring = d_ring_;
+            mp.d_ring_meta = d_ring_meta_;
+            buddhabrot::launch_mh(mp);
+        }
+        cudaEventRecord(b.end, stream_compute_);
+        b.orbits = total;
+    };
 
-    // 3. CUDA tone-map: histogram → float4 with a SHARED max so colour ratios
-    //    are preserved across zoom (kills the yellow-banana hue drift).
-    const double default_scale = 2.0;
-    const double zoom = default_scale / std::max(1e-12, app.view().scale);
-    const float zoom_exposure_scale = (zoom <= 1.5) ? 1.0f
-                                                    : (float)(1.0 / std::pow(zoom, 0.65));
-    const float effective_exposure = app.view().exposure * zoom_exposure_scale;
+    if (synchronous) {
+        Batch& b = batches_[0];
+        launch_work(b);
+        cudaStreamSynchronize(stream_compute_);
+        account(b, 12.0);
+        batch_head_ = batch_tail_ = 0;
+        return;
+    }
+
+    // During an interaction burst, keep batches short so a view change wastes
+    // at most a few ms of stale accumulation; otherwise aim for ~10 ms
+    // batches (well under a 60 Hz frame, decent kernel size).
+    const bool interacting = now_seconds() - last_view_change_time_ < 0.15;
+    const double target_ms = interacting ? 4.0 : 10.0;
+
+    // Retire finished batches (oldest first), feeding the autotune.
+    while (batches_[batch_tail_].active &&
+           cudaEventQuery(batches_[batch_tail_].end) == cudaSuccess) {
+        account(batches_[batch_tail_], target_ms);
+        batch_tail_ = (batch_tail_ + 1) % kBatchSlots;
+    }
+
+    // Keep the compute stream fed: with both slots queued (~2 batches deep)
+    // the GPU never starves between frames.
+    while (!batches_[batch_head_].active) {
+        Batch& b = batches_[batch_head_];
+        launch_work(b);
+        b.active = true;
+        batch_head_ = (batch_head_ + 1) % kBatchSlots;
+    }
+}
+
+void Renderer::run_display_chain(App& app, double zoom, bool fresh_stats) {
+    const ViewState& v = app.view();
+
+    const float eq_eff = eq_auto_
+        ? (float)std::clamp((zoom - 1.2) / 1.8, 0.0, 1.0)
+        : std::clamp(eq_strength_, 0.0f, 1.0f);
+    last_eq_strength_ = eq_eff;
+
+    buddhabrot::EqParams ep{};
+    ep.d_hist  = d_hist_;
+    ep.width   = hist_w_;
+    ep.height  = hist_h_;
+    ep.d_bins  = d_eq_bins_;
+    ep.d_cdf   = d_eq_cdf_;
+    ep.d_stats = d_eq_stats_;
+    ep.clip_limit = eq_clip_;
+    ep.ema_alpha  = fresh_stats ? 1.0f : 0.25f;
+    ep.reset      = eq_reset_pending_ || fresh_stats;
+    ep.stream     = stream_display_;
+    buddhabrot::launch_eq_build(ep);
+    eq_reset_pending_ = false;
+
+    // Legacy reference-path behaviour preserved under the EQ blend: zoom
+    // exposure rolloff and the shared-max hybrid only matter as eq_eff -> 0.
+    const float zoom_exposure = (zoom <= 1.5) ? 1.0f : (float)(1.0 / std::pow(zoom, 0.65));
+    float shared_blend = (float)std::clamp((zoom - 2.0) / 8.0, 0.0, 1.0) * (1.0f - eq_eff);
 
     buddhabrot::TonemapParams tp{};
-    tp.d_hist  = static_cast<unsigned int*>(d_hist_);
+    tp.d_hist  = d_hist_;
     tp.d_out   = d_tonemap_;
     tp.width   = hist_w_;
     tp.height  = hist_h_;
-    tp.max_r   = h_max[0];
-    tp.max_g   = h_max[1];
-    tp.max_b   = h_max[2];
-    tp.exposure   = effective_exposure;
-    tp.gamma      = app.view().gamma;
-    tp.norm_floor = 15.0f;
-    // Zoom-adaptive blend: at zoom≤2 use per-channel (preserves the natural
-    // blue/teal background tint); ramp toward shared-max as zoom increases so
-    // the R-dominance from MH-found long orbits doesn't yellow-banana the image.
-    {
-        float blend = (float)((zoom - 2.0) / 8.0);
-        if (blend < 0.0f) blend = 0.0f;
-        if (blend > 1.0f) blend = 1.0f;
-        tp.use_shared_max = shared_max_norm_ ? blend : 0.0f;
-    }
+    tp.d_cdf   = d_eq_cdf_;
+    tp.d_stats = d_eq_stats_;
+    tp.eq_strength = eq_eff;
+    tp.exposure    = v.exposure * zoom_exposure;
+    tp.gamma       = v.gamma;
+    tp.norm_floor  = 15.0f;
+    tp.shared_max_blend = shared_blend;
+    tp.stream      = stream_display_;
     buddhabrot::launch_tonemap_to_float4(tp);
 
-    // 4. (Optional) OptiX AI denoise: float4 → float4. If unavailable, just
-    //    forward the tone-mapped buffer directly.
     const float* display_floats = d_tonemap_;
 #if defined(BUDDHABROT_HAS_OPTIX)
     if (denoise_enabled_ && denoiser::ready()) {
-        if (denoiser::denoise(d_tonemap_, d_denoised_)) {
+        if (denoiser::denoise(d_tonemap_, d_denoised_, stream_display_)) {
             display_floats = d_denoised_;
         }
     }
 #endif
 
-    // 5. Encode float4 [0,1] → packed RGBA8 for upload.
-    buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_);
+    buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_,
+                                       stream_display_);
 
-    // 6. Stream the RGBA8 buffer to the display texture via PBO.
     cudaGraphicsResource* res = static_cast<cudaGraphicsResource*>(cuda_pbo_);
-    cudaGraphicsMapResources(1, &res, 0);
+    cudaGraphicsMapResources(1, &res, stream_display_);
     void* dev_ptr = nullptr;
     size_t mapped_size = 0;
     cudaGraphicsResourceGetMappedPointer(&dev_ptr, &mapped_size, res);
-    cudaMemcpy(dev_ptr, d_rgba8_, (size_t)hist_w_ * hist_h_ * 4, cudaMemcpyDeviceToDevice);
-    cudaGraphicsUnmapResources(1, &res, 0);
+    cudaMemcpyAsync(dev_ptr, d_rgba8_, (size_t)hist_w_ * hist_h_ * 4,
+                    cudaMemcpyDeviceToDevice, stream_display_);
+    cudaGraphicsUnmapResources(1, &res, stream_display_);
+}
+
+void Renderer::upload_and_draw(App& app, bool composite_to_screen) {
+    const ViewState& v = app.view();
 
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, hist_pbo_);
     glBindTexture(GL_TEXTURE_2D, hist_tex_);
@@ -672,12 +625,25 @@ void Renderer::render_frame(App& app) {
                     GL_RGBA, GL_UNSIGNED_BYTE, (void*)0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-    // 7. Draw fullscreen quad with passthrough shader.
-    if (output_fbo_) {
+    // Reprojection transform: where the current view's UV lands in the
+    // previous snapshot's UV space (uv_old = 0.5 + (uv-0.5)*k + offset).
+    float k = 1.0f;
+    float off_u = 0.0f, off_v = 0.0f;
+    float fade = 0.0f;
+    if (have_prev_ && crossfade_ > 0.0f && prev_view_scale_ > 0.0) {
+        const double aspect = (double)hist_w_ / (double)hist_h_;
+        k = (float)(v.scale / prev_view_scale_);
+        off_u = (float)((v.center_im - prev_view_cy_) / (2.0 * prev_view_scale_ * aspect));
+        off_v = (float)((prev_view_cx_ - v.center_re) / (2.0 * prev_view_scale_));
+        fade = crossfade_;
+    }
+
+    const bool to_output = (output_fbo_ != 0) && !composite_to_screen;
+    if (to_output) {
         glBindFramebuffer(GL_FRAMEBUFFER, output_fbo_);
         glViewport(0, 0, output_w_, output_h_);
     } else {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, composite_fbo_);
         glViewport(0, 0, hist_w_, hist_h_);
     }
     glClearColor(0.f, 0.f, 0.f, 1.f);
@@ -685,11 +651,68 @@ void Renderer::render_frame(App& app) {
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, hist_tex_);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, prev_tex_ ? prev_tex_ : hist_tex_);
+    glUniform1i(u_live_, 0);
+    glUniform1i(u_prev_, 1);
+    glUniform1f(u_fade_, to_output ? 0.0f : fade);
+    glUniform1f(u_scale_, k);
+    glUniform2f(u_offset_, off_u, off_v);
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);
-    if (output_fbo_) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    auto t1 = std::chrono::high_resolution_clock::now();
-    last_present_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count() - last_compute_ms_;
+    if (!to_output) {
+        // Blit the composite to the backbuffer; the composite texture then
+        // holds exactly what is on screen, ready to become the crossfade
+        // source on the next view change.
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, composite_fbo_);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, hist_w_, hist_h_, 0, 0, hist_w_, hist_h_,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        displayed_cx_ = v.center_re;
+        displayed_cy_ = v.center_im;
+        displayed_scale_ = v.scale;
+        have_display_ = true;
+    }
+}
+
+void Renderer::render_frame(App& app) {
+    const double t0 = now_seconds();
+    const double dt = std::min(t0 - last_frame_time_, 0.1);
+    last_frame_time_ = t0;
+
+    const double zoom = 2.0 / std::max(1e-30, app.view().scale);
+
+    handle_view_change(app);
+    pump_batches(app, zoom, /*synchronous=*/false);
+    run_display_chain(app, zoom, /*fresh_stats=*/false);
+    upload_and_draw(app, /*composite_to_screen=*/true);
+
+    // Crossfade decay (~0.35 s time constant).
+    if (crossfade_ > 0.0f) {
+        crossfade_ *= (float)std::exp(-dt / 0.35);
+        if (crossfade_ < 0.02f) { crossfade_ = 0.0f; have_prev_ = false; }
+    }
+
+    last_present_ms_ = (now_seconds() - t0) * 1000.0;
+    ds_active_ = app.view().scale < 1e-3;
+}
+
+void Renderer::run_compute_only(App& app) {
+    if (app.view().paused) return;
+    const double zoom = 2.0 / std::max(1e-30, app.view().scale);
+    handle_view_change(app);
+    pump_batches(app, zoom, /*synchronous=*/true);
+    ds_active_ = app.view().scale < 1e-3;
+}
+
+void Renderer::render_display_only(App& app) {
+    const double zoom = 2.0 / std::max(1e-30, app.view().scale);
+    run_display_chain(app, zoom, /*fresh_stats=*/true);
+    cudaStreamSynchronize(stream_display_);
+    upload_and_draw(app, /*composite_to_screen=*/false);
+    glFinish();
 }

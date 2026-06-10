@@ -1,43 +1,45 @@
-// Buddhabrot CUDA kernels — matches TheCymaera/buddhabrot reference algorithm.
+// Buddhabrot CUDA kernels — v4.
 //
-// Key contract (per-orbit-STEP channel writes, NOT per-orbit):
-//   For each escaping orbit, replay the orbit. At iteration step i (0..et-1):
-//     if i <= max_iter_R, increment R channel at this pixel
-//     if i <= max_iter_G, increment G channel
-//     if i <= max_iter_B, increment B channel
-// This makes:
-//   R = histogram of pixel visits over the *first 1000* steps of all orbits
-//   G = ditto over first 100 steps
-//   B = ditto over first 10 steps
-// The natural nebulabrot color emerges: hot core (visited by all stages) is white,
-// long-orbit filaments are red-only, brief-traversal regions skew blue.
+// Algorithm contract (unchanged from the TheCymaera reference):
+//   Per-orbit-STEP channel writes. For each escaping orbit, replay it; at step
+//   i the R channel is incremented if i <= budget_r, G if i <= budget_g, B if
+//   i <= budget_b. Sample disk radius 2.5 at origin, bailout |z|^2 > 16,
+//   canonical 90-degree rotation.
 //
-// Sample c uniformly in a DISK of radius 2.5 around the origin (not a rectangle),
-// with sqrt-of-u radial distribution to get true area-uniform.
-//
-// Bailout |z|² > 16 (radius=4), not 256.
+// v4 changes (BUILD_LOG.md 2026-06-10):
+//   1. uint64 histogram with importance-sampling weights. Every deposit is
+//      w = kHistScale * p_uniform(c) / p_mix(c), stochastically rounded, so
+//      the histogram is an unbiased estimate of the uniform-disk reference
+//      measure regardless of how c was drawn. Pure uniform => w = kHistScale.
+//   2. Defensive mixture sampling: uniform disk + global boundary map +
+//      view-hit map, drawn via Vose alias tables. Replaces Metropolis-
+//      Hastings (whose unweighted deposits overcounted long orbits by a
+//      factor of E, the source of the v2/v3 deep-zoom sepia bias).
+//   3. No atomicMax in the deposit path (the old per-increment global
+//      atomicMax was a 3-address contention point). Display statistics come
+//      from the EQ pass.
+//   4. Pixel projection in double with the rotation as an exact axis swap;
+//      orbit iteration in float32, or double-single (df64) at deep zoom.
+//   5. Display: per-channel histogram equalisation over log2-domain bins
+//      with CLAHE-style clipping and a temporally smoothed CDF, blended with
+//      the legacy reference curve by eq_strength.
+//   All kernels are launched on a caller stream; nothing here synchronises.
 
 #include "buddhabrot.cuh"
 
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdio>
 
 namespace {
 
-// histogram layout: row-major, 4 u32 per pixel (R, G, B, _) — stride 4 so the
-// buffer can be uploaded directly as a GL_RGBA32UI texture. The 4th slot per
-// pixel is unused. Max-tracking slots live at the tail: `W*H*4 + {0,1,2}`.
-//   index(x, y, ch) = (y * W + x) * 4 + ch          (ch in 0..2)
-//   max_index(ch)   = W * H * 4 + ch                (ch in 0..2)
-
-cudaEvent_t g_t0 = nullptr;
-cudaEvent_t g_t1 = nullptr;
-double      g_last_ms = 0.0;
-
-inline void ensure_events() {
-    if (!g_t0) cudaEventCreate(&g_t0);
-    if (!g_t1) cudaEventCreate(&g_t1);
-}
+using buddhabrot::kImapGrid;
+using buddhabrot::kImapCells;
+using buddhabrot::kEqBins;
+using buddhabrot::kHistScale;
+using buddhabrot::kRefineSlots;
+using buddhabrot::kSubGrid;
+using buddhabrot::kSubCells;
 
 #define CK(call) do {                                                    \
     cudaError_t e = (call);                                              \
@@ -46,6 +48,8 @@ inline void ensure_events() {
                      #call, __FILE__, __LINE__, cudaGetErrorString(e));  \
     }                                                                    \
 } while (0)
+
+// ---------------- RNG ----------------
 
 __device__ __forceinline__ uint32_t pcg_hash(uint32_t input) {
     uint32_t state = input * 747796405u + 2891336453u;
@@ -64,521 +68,1002 @@ __device__ __forceinline__ float u01(uint32_t& s) {
     return (float)xorshift32(s) * (1.0f / 4294967296.0f);
 }
 
-__device__ __forceinline__ float random_f32_unit_safe(uint32_t& s) {
-    return u01(s);
+// ---------------- double-single (df64) arithmetic ----------------
+//
+// Two-float arithmetic per Dekker/Knuth, ~2^-47 relative precision. The
+// project compiles CUDA with --use_fast_math, which permits mul+add
+// contraction — that would silently break TwoProd/TwoSum, so every operation
+// here uses the explicitly rounded intrinsics, which fast-math cannot touch.
+
+struct ds { float hi, lo; };
+
+__device__ __forceinline__ ds ds_from_double(double d) {
+    float hi = (float)d;
+    float lo = (float)(d - (double)hi);
+    return { hi, lo };
 }
 
-// Two independent N(0, 1) Gaussians via Box-Muller.
-__device__ __forceinline__ void gauss2(uint32_t& s, float& g0, float& g1) {
-    float u1 = fmaxf(u01(s), 1e-7f);
-    float u2 = u01(s);
-    float r = sqrtf(-2.0f * logf(u1));
-    float a = 6.2831853f * u2;
-    g0 = r * cosf(a);
-    g1 = r * sinf(a);
+__device__ __forceinline__ double ds_to_double(ds a) {
+    return (double)a.hi + (double)a.lo;
 }
 
-// Sample a point inside a disk centred on `center` with radius `radius`.
-// `uniform_area` = true gives area-uniform (sqrt of radial u). Otherwise concentrated.
-__device__ __forceinline__ float2 sample_disk(uint32_t& s, float cx, float cy, float radius, bool uniform_area) {
-    float u1 = u01(s);
-    float u2 = u01(s);
-    if (uniform_area) u2 = sqrtf(u2);
-    float theta = 6.28318530718f * u1;
-    float r = radius * u2;
-    return make_float2(cx + cosf(theta) * r, cy + sinf(theta) * r);
+__device__ __forceinline__ ds two_sum(float a, float b) {
+    float s  = __fadd_rn(a, b);
+    float bb = __fsub_rn(s, a);
+    float err = __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb));
+    return { s, err };
 }
 
-// Apply the view transform. Mirrors compute.wgsl `world_to_pixel`:
-//   1. Subtract view_center.
-//   2. Rotate by -rotation.
-//   3. Normalise into [0, 1] using y-span and aspect ratio.
-//   4. Scale to integer pixel.
-__device__ __forceinline__ int2 world_to_pixel(
-    float wx, float wy,
-    float view_cx, float view_cy,
-    float cos_neg_rot, float sin_neg_rot,
-    float view_y_span, float view_aspect_ratio,
-    int W, int H
-) {
-    float ox = wx - view_cx;
-    float oy = wy - view_cy;
-    float rx = cos_neg_rot * ox - sin_neg_rot * oy;
-    float ry = sin_neg_rot * ox + cos_neg_rot * oy;
-    float half_w = view_y_span * 0.5f * view_aspect_ratio;
-    float half_h = view_y_span * 0.5f;
-    float nx = (rx + half_w) / (2.0f * half_w);
-    float ny = (ry + half_h) / (2.0f * half_h);
-    int px = (int)floorf(nx * (float)W);
-    int py = (int)floorf(ny * (float)H);
+__device__ __forceinline__ ds two_prod(float a, float b) {
+    float p = __fmul_rn(a, b);
+    float e = __fmaf_rn(a, b, -p);
+    return { p, e };
+}
+
+__device__ __forceinline__ ds ds_renorm(float hi, float lo) {
+    float s = __fadd_rn(hi, lo);
+    float e = __fadd_rn(__fsub_rn(hi, s), lo);
+    return { s, e };
+}
+
+__device__ __forceinline__ ds ds_add(ds a, ds b) {
+    ds s = two_sum(a.hi, b.hi);
+    float lo = __fadd_rn(__fadd_rn(s.lo, a.lo), b.lo);
+    return ds_renorm(s.hi, lo);
+}
+
+__device__ __forceinline__ ds ds_neg(ds a) { return { -a.hi, -a.lo }; }
+
+__device__ __forceinline__ ds ds_sub(ds a, ds b) { return ds_add(a, ds_neg(b)); }
+
+__device__ __forceinline__ ds ds_mul(ds a, ds b) {
+    ds p = two_prod(a.hi, b.hi);
+    float cross = __fadd_rn(__fmul_rn(a.hi, b.lo), __fmul_rn(a.lo, b.hi));
+    float lo = __fadd_rn(p.lo, cross);
+    return ds_renorm(p.hi, lo);
+}
+
+// Multiply by 2 is exact in binary floating point.
+__device__ __forceinline__ ds ds_mul2(ds a) { return { a.hi * 2.0f, a.lo * 2.0f }; }
+
+// ---------------- projection ----------------
+//
+// World -> pixel with the canonical Buddha rotation. rotation = pi/2 always,
+// so instead of cos/sin (whose float32 values are not exactly {0,-1} and
+// introduced a tiny shear in v1..v3) the rotation is the exact axis swap:
+//   rx = oy, ry = -ox.
+// Projection runs in double regardless of orbit precision: float32 binning
+// caused visible Moire/banding past ~1e3 zoom even when the orbit itself was
+// still accurate enough.
+
+struct ProjParams {
+    double cx, cy;        // view centre
+    double half_w, half_h;
+    double sx, sy;        // W / (2*half_w), H / (2*half_h)
+    int    W, H;
+};
+
+__device__ __forceinline__ int2 project(double wx, double wy, const ProjParams& v) {
+    double ox = wx - v.cx;
+    double oy = wy - v.cy;
+    double rx = oy;
+    double ry = -ox;
+    int px = (int)floor((rx + v.half_w) * v.sx);
+    int py = (int)floor((ry + v.half_h) * v.sy);
     return make_int2(px, py);
 }
 
-__device__ __forceinline__ int count_iterations(
-    float cx, float cy, int max_iterations, float escape_radius_sq
-) {
-    float zx = 0.0f, zy = 0.0f;
-    int it = 0;
-    while (it < max_iterations) {
-        float zx2 = zx * zx;
-        float zy2 = zy * zy;
-        float new_zx = zx2 - zy2 + cx;
-        zy = 2.0f * zx * zy + cy;
-        zx = new_zx;
-        it++;
-        if (zx * zx + zy * zy > escape_radius_sq) break;
-    }
-    return it;
+// ---------------- c-space maps ----------------
+
+__device__ __forceinline__ int cell_of(float cre, float cim) {
+    const float k = (float)kImapGrid / 5.0f;       // domain [-2.5, 2.5]
+    int ix = (int)((cre + 2.5f) * k);
+    int iy = (int)((cim + 2.5f) * k);
+    if (ix < 0 || ix >= kImapGrid || iy < 0 || iy >= kImapGrid) return -1;
+    return iy * kImapGrid + ix;
 }
 
-__device__ __forceinline__ void increment_pixel_channel(
-    unsigned int* hist, int W, int H, int px, int py, int channel
-) {
-    if (px < 0 || py < 0 || px >= W || py >= H) return;
-    int pixels = W * H;
-    int index = (py * W + px) * 4 + channel;          // stride 4 for RGBA32UI
-    unsigned int new_value = atomicAdd(&hist[index], 1u) + 1u;
-    int max_index = pixels * 4 + channel;             // max-slots after the pixel array
-    atomicMax(&hist[max_index], new_value);
-}
+// ---------------- orbit iteration ----------------
 
-__device__ __forceinline__ void accumulate_orbit(
-    float cx, float cy, int iterations,
-    int max_iter_r, int max_iter_g, int max_iter_b,
-    unsigned int* hist, int W, int H,
-    float view_cx, float view_cy,
-    float cos_neg_rot, float sin_neg_rot,
-    float view_y_span, float view_aspect_ratio,
-    float escape_radius_sq
-) {
-    float zx = 0.0f, zy = 0.0f;
-    for (int i = 0; i < iterations; i++) {
-        float zx2 = zx * zx;
-        float zy2 = zy * zy;
-        float new_zx = zx2 - zy2 + cx;
-        zy = 2.0f * zx * zy + cy;
-        zx = new_zx;
-        // Don't bailout-check here — the orbit may overshoot the escape radius
-        // briefly and still be on the visible image. We've already determined
-        // it eventually escapes (via count_iterations); replay the path verbatim.
-        int2 px = world_to_pixel(zx, zy, view_cx, view_cy, cos_neg_rot, sin_neg_rot,
-                                 view_y_span, view_aspect_ratio, W, H);
-        if (i <= max_iter_r) increment_pixel_channel(hist, W, H, px.x, px.y, 0);
-        if (i <= max_iter_g) increment_pixel_channel(hist, W, H, px.x, px.y, 1);
-        if (i <= max_iter_b) increment_pixel_channel(hist, W, H, px.x, px.y, 2);
-    }
-}
-
-__global__ void k_sample(
-    unsigned int* hist, int W, int H,
-    int samples_per_thread, uint32_t seed,
-    int max_iter_r, int max_iter_g, int max_iter_b,
-    float sample_cx, float sample_cy, float sample_radius, int uniform_area_int,
-    float view_cx, float view_cy,
-    float cos_neg_rot, float sin_neg_rot,
-    float view_y_span, float view_aspect_ratio,
-    float escape_radius_sq,
-    int anti_int
-) {
-    uint32_t state = seed + (blockIdx.x * blockDim.x + threadIdx.x) * 747796405u + 1u;
-    state = pcg_hash(state);
-    if (state == 0u) state = 1u;
-
-    int max_iter = max_iter_r;
-    if (max_iter_g > max_iter) max_iter = max_iter_g;
-    if (max_iter_b > max_iter) max_iter = max_iter_b;
-    bool uniform_area = (uniform_area_int != 0);
-    bool anti = (anti_int != 0);
-
-    for (int s = 0; s < samples_per_thread; s++) {
-        float2 c = sample_disk(state, sample_cx, sample_cy, sample_radius, uniform_area);
-        int it = count_iterations(c.x, c.y, max_iter, escape_radius_sq);
-        bool inside = (it >= max_iter);
-        if (inside != anti) continue;
-        accumulate_orbit(c.x, c.y, it, max_iter_r, max_iter_g, max_iter_b,
-                         hist, W, H, view_cx, view_cy, cos_neg_rot, sin_neg_rot,
-                         view_y_span, view_aspect_ratio, escape_radius_sq);
+// Escape test with Brent-style periodicity bailout: interior orbits converge
+// to attracting cycles, so compare against a reference point saved at
+// power-of-two step indices and bail as soon as the orbit returns within
+// ~1e-11 of it. Interior proposals would otherwise burn the FULL budget
+// (10k+ iterations at deep zoom) for zero contribution — near the boundary,
+// where the guided sampler concentrates, that is most of the compute.
+template <bool USE_DS>
+__device__ __forceinline__ int orbit_escape(double c_re, double c_im, int max_iter) {
+    if constexpr (!USE_DS) {
+        const float cx = (float)c_re, cy = (float)c_im;
+        float zx = 0.0f, zy = 0.0f;
+        float rx = 0.0f, ry = 0.0f;       // periodicity reference
+        int next_save = 8;
+        int it = 0;
+        while (it < max_iter) {
+            float zx2 = zx * zx;
+            float zy2 = zy * zy;
+            float nzx = zx2 - zy2 + cx;
+            zy = 2.0f * zx * zy + cy;
+            zx = nzx;
+            it++;
+            if (zx * zx + zy * zy > 16.0f) return it;
+            float dx = zx - rx, dy = zy - ry;
+            if (dx * dx + dy * dy < 1e-22f) return -1;   // cycle: interior
+            if (it == next_save) { rx = zx; ry = zy; next_save <<= 1; }
+        }
+        return -1;   // interior
+    } else {
+        const ds cx = ds_from_double(c_re), cy = ds_from_double(c_im);
+        ds zx = { 0, 0 }, zy = { 0, 0 };
+        float rx = 0.0f, ry = 0.0f;
+        int next_save = 8;
+        int it = 0;
+        while (it < max_iter) {
+            ds zx2 = ds_mul(zx, zx);
+            ds zy2 = ds_mul(zy, zy);
+            ds nzx = ds_add(ds_sub(zx2, zy2), cx);
+            zy = ds_add(ds_mul2(ds_mul(zx, zy)), cy);
+            zx = nzx;
+            it++;
+            float mag = __fadd_rn(__fmul_rn(zx.hi, zx.hi), __fmul_rn(zy.hi, zy.hi));
+            if (mag > 16.0f) return it;
+            float dx = zx.hi - rx, dy = zy.hi - ry;
+            if (dx * dx + dy * dy < 1e-22f) return -1;
+            if (it == next_save) { rx = zx.hi; ry = zy.hi; next_save <<= 1; }
+        }
+        return -1;
     }
 }
 
-// ---------- Metropolis-Hastings sampling (zoom-only) ----------
-//
-// At zoom > ~2× the uniform disk-sampling kernel above wastes most of its
-// orbits — they iterate but never visit the visible viewport. MH biases the
-// c-sampling toward c-values whose orbits *do* visit it. Each thread carries
-// a chain (cx, cy, energy=hits-in-viewport) across kernel calls. Each step
-// proposes a small mutation, accepts with prob = E_proposal / E_current, and
-// always replays the proposed orbit's hits regardless of accept/reject (the
-// orbit was traced anyway). 90 % small mutation + 10 % large redraw.
-
-__device__ __forceinline__ int count_hits_in_viewport(
-    float cx, float cy, int max_iter,
-    int W, int H,
-    float view_cx, float view_cy,
-    float cos_neg_rot, float sin_neg_rot,
-    float view_y_span, float view_aspect_ratio,
-    float escape_radius_sq,
-    int* out_iter
+// Replay `iterations` steps verbatim (no bailout check — the orbit may
+// overshoot the escape radius briefly and still be on the visible image),
+// depositing weight w per channel under the step gates. Returns the number
+// of steps that landed NEAR the viewport (a 4x-span window) — the guide maps
+// learn from close approaches too, which converges them far faster at deep
+// zoom where exact crossings are rare. Deposits remain strictly in-bounds.
+template <bool USE_DS>
+__device__ __forceinline__ int orbit_replay_deposit(
+    double c_re, double c_im, int iterations,
+    int budget_r, int budget_g, int budget_b,
+    unsigned long long w,
+    unsigned long long* hist, const ProjParams& v,
+    int* strict_out
 ) {
-    float zx = 0.0f, zy = 0.0f;
-    int hits = 0;
-    int it = 0;
-    while (it < max_iter) {
-        float zx2 = zx * zx;
-        float zy2 = zy * zy;
-        float new_zx = zx2 - zy2 + cx;
-        zy = 2.0f * zx * zy + cy;
-        zx = new_zx;
-        it++;
-        // Same world-to-pixel as the histogram-write path.
-        float ox = zx - view_cx;
-        float oy = zy - view_cy;
-        float rx = cos_neg_rot * ox - sin_neg_rot * oy;
-        float ry = sin_neg_rot * ox + cos_neg_rot * oy;
-        float half_w = view_y_span * 0.5f * view_aspect_ratio;
-        float half_h = view_y_span * 0.5f;
-        if (rx > -half_w && rx < half_w && ry > -half_h && ry < half_h) hits++;
-        if (zx * zx + zy * zy > escape_radius_sq) {
-            *out_iter = it;
-            return hits;
+    int near_hits = 0;
+    int strict = 0;
+    if constexpr (!USE_DS) {
+        const float cx = (float)c_re, cy = (float)c_im;
+        float zx = 0.0f, zy = 0.0f;
+        for (int i = 0; i < iterations; i++) {
+            float zx2 = zx * zx;
+            float zy2 = zy * zy;
+            float nzx = zx2 - zy2 + cx;
+            zy = 2.0f * zx * zy + cy;
+            zx = nzx;
+            int2 p = project((double)zx, (double)zy, v);
+            if (p.x > -2 * v.W && p.x < 3 * v.W && p.y > -2 * v.H && p.y < 3 * v.H) {
+                near_hits++;
+                if (p.x >= 0 && p.y >= 0 && p.x < v.W && p.y < v.H) {
+                    strict++;
+                    if (w) {
+                        size_t idx = ((size_t)p.y * v.W + p.x) * 4;
+                        if (i <= budget_r) atomicAdd(&hist[idx + 0], w);
+                        if (i <= budget_g) atomicAdd(&hist[idx + 1], w);
+                        if (i <= budget_b) atomicAdd(&hist[idx + 2], w);
+                    }
+                }
+            }
+        }
+    } else {
+        const ds cx = ds_from_double(c_re), cy = ds_from_double(c_im);
+        ds zx = { 0, 0 }, zy = { 0, 0 };
+        for (int i = 0; i < iterations; i++) {
+            ds zx2 = ds_mul(zx, zx);
+            ds zy2 = ds_mul(zy, zy);
+            ds nzx = ds_add(ds_sub(zx2, zy2), cx);
+            zy = ds_add(ds_mul2(ds_mul(zx, zy)), cy);
+            zx = nzx;
+            int2 p = project(ds_to_double(zx), ds_to_double(zy), v);
+            if (p.x > -2 * v.W && p.x < 3 * v.W && p.y > -2 * v.H && p.y < 3 * v.H) {
+                near_hits++;
+                if (p.x >= 0 && p.y >= 0 && p.x < v.W && p.y < v.H) {
+                    strict++;
+                    if (w) {
+                        size_t idx = ((size_t)p.y * v.W + p.x) * 4;
+                        if (i <= budget_r) atomicAdd(&hist[idx + 0], w);
+                        if (i <= budget_g) atomicAdd(&hist[idx + 1], w);
+                        if (i <= budget_b) atomicAdd(&hist[idx + 2], w);
+                    }
+                }
+            }
         }
     }
-    *out_iter = -1;   // didn't escape — interior
-    return 0;
+    if (strict_out) *strict_out = strict;
+    return near_hits;
 }
 
-__global__ void k_mh_init(
-    buddhabrot::MHChainState* chains, int N, uint32_t seed,
-    int max_iter,
-    float sample_cx, float sample_cy, float sample_radius,
-    float view_cx, float view_cy,
-    float cos_neg_rot, float sin_neg_rot,
-    float view_y_span, float view_aspect_ratio,
-    float escape_radius_sq,
-    int W, int H
+// ---------------- guided sampling kernel ----------------
+
+struct SampleDev {
+    unsigned long long* hist;
+    ProjParams view;
+    int budget_r, budget_g, budget_b, max_iter;
+    int samples_per_thread;
+    uint32_t seed;
+
+    float alpha_uniform, alpha_global, alpha_view;
+    const float*    prob_global;
+    const uint32_t* alias_global;
+    const float*    thresh_global;
+    const float*    prob_view;
+    const uint32_t* alias_view;
+    const float*    thresh_view;
+
+    const int*      cell_slot;     // refinement: L0 cell -> slot or -1
+    const float*    prob_sub;      // [kRefineSlots * kSubCells]
+    const uint32_t* alias_sub;
+    const float*    thresh_sub;
+    unsigned int*   sub_counts;
+
+    unsigned int* imap_global;
+    unsigned int* imap_view;
+
+    double2*            ring;       // crossing c-values for the MH miner
+    unsigned int*       ring_meta;
+    unsigned long long* mh_stats;   // [0] sum strict_hits*w, [1] sum w
+
+    // MIS across the two estimators (balance heuristic). When the miner is
+    // running with proposal share f, every deposit from EITHER stream is
+    // weighted against the combined density
+    //   q(c) = (1-f) * p_mix(c) + f * pi_mh(c),  pi_mh = E(c) * p_u / b.
+    // This is what kills fireflies: a lucky uniform draw landing on a
+    // crossing family is exactly where pi_mh is enormous, so its weight
+    // collapses to the miner's scale instead of kHistScale/alpha_uniform.
+    float mis_share = 0.0f;        // f
+    float inv_b     = 0.0f;        // 1/b
+};
+
+__device__ __forceinline__ int sub_of(float cre, float cim);
+
+// Mixture density at c, shared by the sampler and the miner. Outputs the
+// cell/slot/sub indices for reuse (map updates).
+__device__ __forceinline__ float eval_pmix(
+    const SampleDev& p, float cre, float cim,
+    int* out_cell, int* out_slot, int* out_sub
 ) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= N) return;
-    uint32_t state = seed + tid * 747796405u + 1u;
-    state = pcg_hash(state);
+    const float p_u_disk = 1.0f / (3.14159265359f * 6.25f);
+    const float cells_per_area = ((float)kImapGrid / 5.0f) * ((float)kImapGrid / 5.0f);
+    const int cell = cell_of(cre, cim);
+    const bool refine = (p.cell_slot != nullptr) && (p.prob_sub != nullptr);
+    const int slot = (refine && cell >= 0) ? p.cell_slot[cell] : -1;
+    const int sub  = (slot >= 0) ? sub_of(cre, cim) : 0;
+    float p_mix = p.alpha_uniform * p_u_disk;
+    if (p.alpha_global > 0.0f && cell >= 0)
+        p_mix += p.alpha_global * p.prob_global[cell] * cells_per_area;
+    if (p.alpha_view > 0.0f && cell >= 0) {
+        float pv = p.prob_view[cell] * cells_per_area;
+        if (slot >= 0)
+            pv *= p.prob_sub[(size_t)slot * kSubCells + sub] * (float)kSubCells;
+        p_mix += p.alpha_view * pv;
+    }
+    *out_cell = cell;
+    *out_slot = slot;
+    *out_sub  = sub;
+    return p_mix;
+}
+
+// Balance-heuristic deposit weight (in kHistScale units) for a c with strict
+// viewport-hit count E, drawn under combined sampling.
+__device__ __forceinline__ float mis_weight(
+    const SampleDev& p, float p_mix, int strict
+) {
+    const float p_u_disk = 1.0f / (3.14159265359f * 6.25f);
+    float q = p_mix;
+    if (p.mis_share > 0.0f) {
+        float pi_mh = (float)strict * p_u_disk * p.inv_b;
+        q = (1.0f - p.mis_share) * p_mix + p.mis_share * pi_mh;
+    }
+    return (float)kHistScale * p_u_disk / q;
+}
+
+__device__ __forceinline__ uint32_t draw_alias_index(
+    uint32_t& s, const uint32_t* alias, const float* thresh, uint32_t n
+) {
+    uint32_t j = xorshift32(s) % n;
+    float v = u01(s);
+    return (v < thresh[j]) ? j : alias[j];
+}
+
+__device__ __forceinline__ float2 jitter_cell(uint32_t& s, uint32_t cell) {
+    int iy = (int)(cell / kImapGrid);
+    int ix = (int)(cell % kImapGrid);
+    const float cs = 5.0f / (float)kImapGrid;
+    float cre = -2.5f + ((float)ix + u01(s)) * cs;
+    float cim = -2.5f + ((float)iy + u01(s)) * cs;
+    return make_float2(cre, cim);
+}
+
+// Sub-cell index of c within its L0 cell (kSubGrid x kSubGrid).
+__device__ __forceinline__ int sub_of(float cre, float cim) {
+    const float k = (float)kImapGrid / 5.0f;
+    float fx = (cre + 2.5f) * k;
+    float fy = (cim + 2.5f) * k;
+    int sx = (int)((fx - floorf(fx)) * (float)kSubGrid);
+    int sy = (int)((fy - floorf(fy)) * (float)kSubGrid);
+    sx = min(max(sx, 0), kSubGrid - 1);
+    sy = min(max(sy, 0), kSubGrid - 1);
+    return sy * kSubGrid + sx;
+}
+
+template <bool USE_DS>
+__global__ void __launch_bounds__(256) k_sample(SampleDev p) {
+    uint32_t state = pcg_hash(p.seed + (blockIdx.x * blockDim.x + threadIdx.x) * 747796405u + 1u);
     if (state == 0u) state = 1u;
 
-    // Search up to 256 random c-values; pick the one whose orbit hits the viewport
-    // most. Even a single hit is enough seed for MH to bootstrap from.
-    float best_cx = 0.0f, best_cy = 0.0f;
-    int   best_hits = 0;
-    for (int t = 0; t < 256; t++) {
-        float2 c = sample_disk(state, sample_cx, sample_cy, sample_radius, true);
-        int it = -1;
-        int h = count_hits_in_viewport(c.x, c.y, max_iter, W, H,
-                                       view_cx, view_cy, cos_neg_rot, sin_neg_rot,
-                                       view_y_span, view_aspect_ratio, escape_radius_sq, &it);
-        if (it < 0) continue;            // didn't escape — interior, skip
-        if (h > best_hits) {
-            best_cx = c.x;
-            best_cy = c.y;
-            best_hits = h;
-            if (best_hits >= 4) break;   // good enough; MH will refine
-        }
-    }
-    chains[tid].cx = best_cx;
-    chains[tid].cy = best_cy;
-    chains[tid].energy = (float)max(best_hits, 1);
-    chains[tid].rng = state;
-}
+    // Per-block aggregation of the b-estimate sums (one global atomic per
+    // block instead of one per proposal).
+    __shared__ unsigned long long s_sum_hw, s_sum_w;
+    if (threadIdx.x == 0) { s_sum_hw = 0; s_sum_w = 0; }
+    __syncthreads();
 
-__global__ void k_mh_step(
-    buddhabrot::MHChainState* chains, int N,
-    unsigned int* hist, int W, int H,
-    int steps_per_thread,
-    int max_iter_r, int max_iter_g, int max_iter_b,
-    float sample_cx, float sample_cy, float sample_radius,
-    float sigma_small, float sigma_large,   // mutation sigmas (small primary, large for occasional kicks)
-    float view_cx, float view_cy,
-    float cos_neg_rot, float sin_neg_rot,
-    float view_y_span, float view_aspect_ratio,
-    float escape_radius_sq
-) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= N) return;
-    buddhabrot::MHChainState st = chains[tid];
-    uint32_t state = st.rng;
-    int max_iter = max_iter_r;
-    if (max_iter_g > max_iter) max_iter = max_iter_g;
-    if (max_iter_b > max_iter) max_iter = max_iter_b;
+    // Uniform-disk density (the reference measure).
+    const float p_u_disk = 1.0f / (3.14159265359f * 6.25f);
 
-    for (int s = 0; s < steps_per_thread; s++) {
-        float u = random_f32_unit_safe(state);
-        float prop_cx, prop_cy;
-        if (u < 0.10f) {
-            // 10 % large redraw — uniform disk re-sample.
-            float2 c = sample_disk(state, sample_cx, sample_cy, sample_radius, true);
-            prop_cx = c.x;
-            prop_cy = c.y;
-        } else if (u < 0.40f) {
-            // 30 % medium kick — sigma_large Gaussian.
-            float g0, g1;
-            gauss2(state, g0, g1);
-            prop_cx = st.cx + g0 * sigma_large;
-            prop_cy = st.cy + g1 * sigma_large;
+    const bool refine = (p.cell_slot != nullptr) && (p.prob_sub != nullptr)
+                     && (p.alias_sub != nullptr) && (p.thresh_sub != nullptr);
+
+    for (int s = 0; s < p.samples_per_thread; s++) {
+        // ---- draw c from the defensive mixture ----
+        float pick = u01(state);
+        float cre, cim;
+        bool from_uniform = false;
+        if (pick < p.alpha_uniform || (p.alpha_global <= 0.0f && p.alpha_view <= 0.0f)) {
+            // uniform disk, area-uniform via sqrt radial
+            float t = 6.28318530718f * u01(state);
+            float r = 2.5f * sqrtf(u01(state));
+            cre = r * cosf(t);
+            cim = r * sinf(t);
+            from_uniform = true;
+        } else if (pick < p.alpha_uniform + p.alpha_global) {
+            uint32_t cell = draw_alias_index(state, p.alias_global, p.thresh_global,
+                                             (uint32_t)kImapCells);
+            float2 c = jitter_cell(state, cell);
+            cre = c.x; cim = c.y;
         } else {
-            // 60 % small mutation — sigma_small Gaussian.
-            float g0, g1;
-            gauss2(state, g0, g1);
-            prop_cx = st.cx + g0 * sigma_small;
-            prop_cy = st.cy + g1 * sigma_small;
+            uint32_t cell = draw_alias_index(state, p.alias_view, p.thresh_view,
+                                             (uint32_t)kImapCells);
+            int slot = refine ? p.cell_slot[cell] : -1;
+            if (slot >= 0) {
+                // refined cell: draw a sub-cell, jitter within it
+                uint32_t sub = draw_alias_index(state,
+                                                p.alias_sub  + (size_t)slot * kSubCells,
+                                                p.thresh_sub + (size_t)slot * kSubCells,
+                                                (uint32_t)kSubCells);
+                int iy = (int)(cell / kImapGrid), ix = (int)(cell % kImapGrid);
+                int sy = (int)(sub / kSubGrid),  sx = (int)(sub % kSubGrid);
+                const float cs  = 5.0f / (float)kImapGrid;
+                const float scs = cs / (float)kSubGrid;
+                cre = -2.5f + (float)ix * cs + ((float)sx + u01(state)) * scs;
+                cim = -2.5f + (float)iy * cs + ((float)sy + u01(state)) * scs;
+            } else {
+                float2 c = jitter_cell(state, cell);
+                cre = c.x; cim = c.y;
+            }
         }
-        // Reject proposals outside the c-disk.
-        float dx = prop_cx - sample_cx, dy = prop_cy - sample_cy;
-        if (dx * dx + dy * dy > sample_radius * sample_radius) continue;
 
-        int it = -1;
-        int h = count_hits_in_viewport(prop_cx, prop_cy, max_iter, W, H,
-                                       view_cx, view_cy, cos_neg_rot, sin_neg_rot,
-                                       view_y_span, view_aspect_ratio, escape_radius_sq, &it);
-        if (it < 0) continue;            // interior — no contribution
-        if (h == 0) continue;            // misses viewport entirely — skip
+        // ---- mixture density at c and IS weight (b-estimate bookkeeping
+        //      always uses the PURE mixture weight, independent of MIS) ----
+        const bool in_disk = (cre * cre + cim * cim) <= 6.25f;
+        if (!in_disk) continue;            // outside the reference measure: weight 0
+        int cell, slot, sub;
+        const float p_mix = eval_pmix(p, cre, cim, &cell, &slot, &sub);
+        if (p_mix <= 0.0f) continue;
 
-        // Always accumulate the proposed orbit's hits.
-        accumulate_orbit(prop_cx, prop_cy, it, max_iter_r, max_iter_g, max_iter_b,
-                         hist, W, H, view_cx, view_cy, cos_neg_rot, sin_neg_rot,
-                         view_y_span, view_aspect_ratio, escape_radius_sq);
+        const float wf = (float)kHistScale * p_u_disk / p_mix;
+        unsigned long long w = (unsigned long long)wf;
+        float frac = wf - (float)w;
+        if (u01(state) < frac) w += 1;
+        if (p.mh_stats) atomicAdd(&s_sum_w, w);
+        if (w == 0) continue;              // Russian-roulette: skip the whole orbit
 
-        // Acceptance: ratio of energies (h vs current).
-        float E_prop = (float)h;
-        float alpha = E_prop / fmaxf(st.energy, 1e-6f);
-        bool accept = (alpha >= 1.0f) || (random_f32_unit_safe(state) < alpha);
+        // ---- orbit ----
+        int it = orbit_escape<USE_DS>(cre, cim, p.max_iter);
+        if (it < 0) continue;              // interior
+
+        // Global boundary map: escape-length density. Fed only by the uniform
+        // component so the map stays an unbiased boundary estimate (guided
+        // draws feeding it back would compound their own bias).
+        if (from_uniform && p.imap_global && cell >= 0)
+            atomicAdd(&p.imap_global[cell], (unsigned int)min(it, 1023));
+
+        int strict = 0;
+        int hits;
+        if (p.mis_share > 0.0f) {
+            // MIS active: count first, then deposit at the balance-heuristic
+            // weight (which depends on the strict count). Non-crossing orbits
+            // pay one replay either way; crossers pay one extra — rare here.
+            hits = orbit_replay_deposit<USE_DS>(
+                cre, cim, it, p.budget_r, p.budget_g, p.budget_b, 0ull,
+                p.hist, p.view, &strict);
+            if (strict > 0) {
+                float wf2 = mis_weight(p, p_mix, strict);
+                unsigned long long w2 = (unsigned long long)wf2;
+                if (u01(state) < wf2 - (float)w2) w2 += 1;
+                if (w2 > 0) {
+                    int dummy = 0;
+                    orbit_replay_deposit<USE_DS>(
+                        cre, cim, it, p.budget_r, p.budget_g, p.budget_b, w2,
+                        p.hist, p.view, &dummy);
+                }
+            }
+        } else {
+            hits = orbit_replay_deposit<USE_DS>(
+                cre, cim, it, p.budget_r, p.budget_g, p.budget_b, w,
+                p.hist, p.view, &strict);
+        }
+
+        // Crossing support: feed the b estimate and the miner's seed ring.
+        if (strict > 0) {
+            if (p.mh_stats)
+                atomicAdd(&s_sum_hw, (unsigned long long)strict * w);
+            if (p.ring && p.ring_meta) {
+                unsigned int slot_i = atomicAdd(&p.ring_meta[0], 1u)
+                                    % (unsigned int)buddhabrot::kRingSize;
+                p.ring[slot_i] = make_double2(cre, cim);
+            }
+        }
+
+        // View map: raw near-viewport hits. Deliberately NOT effort-corrected
+        // — a guided draw feeding its own cell back is a rich-get-richer bias
+        // in the GUIDE only (the image stays unbiased via the weights), and
+        // raw counts are what lets the map warm up at deep zoom, where the
+        // corrected contribution would shrink with the weights and stall the
+        // bootstrap. Over-concentration is kept in check by the per-rebuild
+        // halving and the defensive uniform/global components.
+        if (p.imap_view && cell >= 0 && hits > 0) {
+            unsigned int h = (unsigned int)min(hits, 4095);
+            atomicAdd(&p.imap_view[cell], h);
+            if (slot >= 0 && p.sub_counts)
+                atomicAdd(&p.sub_counts[(size_t)slot * kSubCells + sub], h);
+        }
+    }
+
+    __syncthreads();
+    if (p.mh_stats && threadIdx.x == 0) {
+        if (s_sum_hw) atomicAdd(&p.mh_stats[0], s_sum_hw);
+        if (s_sum_w)  atomicAdd(&p.mh_stats[1], s_sum_w);
+    }
+}
+
+// ---------------- Metropolis miner ----------------
+//
+// Chains live where the mixture stream found crossings and walk locally with
+// log-uniform mutation radii. Every escaping proposal with strict hits E' is
+// deposited at the MIS balance-heuristic weight (shared with the sampler),
+// which at mined c-values reduces to ~b/(f*E') — so a state's deposit mass
+// cancels its visitation frequency and the long-orbit overcounting that
+// produced the v2/v3 sepia cannot recur. Acceptance alpha = E'/E keeps the
+// chain on pi(c) ∝ E(c). Respawn from the ring on stale epoch, dead energy,
+// or a 5% kick (keeps chains spread over every discovered crossing family).
+
+struct MhDev {
+    SampleDev base;                 // view/budgets/guide tables/MIS terms
+    int steps_per_chain;
+    uint32_t epoch;
+    buddhabrot::MhChain* chains;
+    const double2* ring;
+    const unsigned int* ring_meta;
+};
+
+template <bool USE_DS>
+__global__ void __launch_bounds__(256) k_mh(MhDev p) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= buddhabrot::kMhChains) return;
+    buddhabrot::MhChain st = p.chains[tid];
+    uint32_t state = st.rng;
+    if (state == 0u) {
+        state = pcg_hash(p.base.seed + tid * 747796405u + 1u);
+        if (state == 0u) state = 1u;
+    }
+
+    const unsigned int ring_count =
+        min(p.ring_meta[0], (unsigned int)buddhabrot::kRingSize);
+    if (ring_count == 0) { p.chains[tid].rng = state; return; }
+
+    const float sigma_cap = (float)p.base.view.half_h;
+
+    for (int s = 0; s < p.steps_per_chain; s++) {
+        double pcx, pcy;
+        bool respawn = (st.epoch != p.epoch) || (st.energy <= 0.0f)
+                    || (u01(state) < 0.05f);
+        if (respawn) {
+            unsigned int j = xorshift32(state) % ring_count;
+            double2 c = p.ring[j];
+            pcx = c.x; pcy = c.y;
+        } else {
+            // Log-uniform mutation radius spanning 8 decades below the
+            // viewport scale (Boswell's design). Orbit sensitivity to c grows
+            // exponentially with the step index, so the radius that preserves
+            // a crossing varies wildly per orbit — the log-uniform proposal
+            // lets the acceptance test self-select productive scales instead
+            // of committing to one sigma that is wrong almost everywhere.
+            float r = sigma_cap * exp10f(-8.0f * u01(state));
+            float ang = 6.2831853f * u01(state);
+            pcx = st.cx + (double)(r * cosf(ang));
+            pcy = st.cy + (double)(r * sinf(ang));
+        }
+        if (pcx * pcx + pcy * pcy > 6.25) continue;   // outside reference disk
+
+        int it = orbit_escape<USE_DS>(pcx, pcy, p.base.max_iter);
+        if (it < 0) continue;
+
+        // Count strict hits first (w = 0 replay), then deposit at the shared
+        // MIS weight evaluated for this c and E'.
+        int strict = 0;
+        orbit_replay_deposit<USE_DS>(pcx, pcy, it,
+                                     p.base.budget_r, p.base.budget_g, p.base.budget_b,
+                                     0ull, p.base.hist, p.base.view, &strict);
+        if (strict <= 0) continue;
+
+        int cell, slot, sub;
+        float p_mix = eval_pmix(p.base, (float)pcx, (float)pcy, &cell, &slot, &sub);
+        float wf = mis_weight(p.base, p_mix, strict);
+        unsigned long long w = (unsigned long long)wf;
+        if (u01(state) < wf - (float)w) w += 1;
+        if (w > 0) {
+            int dummy = 0;
+            orbit_replay_deposit<USE_DS>(pcx, pcy, it,
+                                         p.base.budget_r, p.base.budget_g, p.base.budget_b,
+                                         w, p.base.hist, p.base.view, &dummy);
+        }
+
+        // Mined crossings are the strongest guide signal — feed the maps.
+        if (p.base.imap_view && cell >= 0) {
+            unsigned int h = (unsigned int)min(strict, 4095);
+            atomicAdd(&p.base.imap_view[cell], h);
+            if (slot >= 0 && p.base.sub_counts)
+                atomicAdd(&p.base.sub_counts[(size_t)slot * kSubCells + sub], h);
+        }
+
+        // Metropolis accept on energy ratio (respawn always adopts).
+        float E_prop = (float)strict;
+        bool accept = respawn || (E_prop >= st.energy)
+                   || (u01(state) * st.energy < E_prop);
         if (accept) {
-            st.cx = prop_cx;
-            st.cy = prop_cy;
+            st.cx = pcx;
+            st.cy = pcy;
             st.energy = E_prop;
+            st.epoch = p.epoch;
         }
     }
     st.rng = state;
-    chains[tid] = st;
+    p.chains[tid] = st;
+}
+
+// ---------------- histogram equalisation ----------------
+//
+// Fixed 512 log2-domain bins (8 per octave) cover any uint64 count with no
+// dependence on a global max — which is what lets the whole display pipeline
+// stay on-device with zero host round-trips.
+
+__device__ __forceinline__ int eq_bin_of(unsigned long long v) {
+    float lv = log2f((float)v + 1.0f);
+    int b = (int)(lv * 8.0f);
+    return min(max(b, 0), kEqBins - 1);
+}
+
+__global__ void k_eq_accum(
+    const unsigned long long* __restrict__ hist, long long n_pixels,
+    unsigned int* __restrict__ bins
+) {
+    __shared__ unsigned int sbins[3 * kEqBins];
+    for (int i = threadIdx.x; i < 3 * kEqBins; i += blockDim.x) sbins[i] = 0;
+    __syncthreads();
+
+    for (long long i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_pixels;
+         i += (long long)gridDim.x * blockDim.x) {
+        size_t base = (size_t)i * 4;
+        #pragma unroll
+        for (int ch = 0; ch < 3; ch++) {
+            unsigned long long v = hist[base + ch];
+            if (v) atomicAdd(&sbins[ch * kEqBins + eq_bin_of(v)], 1u);
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 3 * kEqBins; i += blockDim.x)
+        if (sbins[i]) atomicAdd(&bins[i], sbins[i]);
+}
+
+// Single-block finalize: CLAHE clip -> prefix sum -> normalise -> EMA against
+// the previous CDF -> stats. Also zeroes the bin scratch for the next frame.
+//
+// The clip-redistribution and the CDF are confined to the OCCUPIED bin span
+// [lo, hi]: the 512 fixed bins cover all of uint64, but real data spans a few
+// dozen octaves at most, and spreading redistributed mass over empty bins
+// would compress the usable tonal range into a gray sliver (Ward Larson's
+// operator likewise builds its histogram over the actual data range).
+__global__ void k_eq_finalize(
+    unsigned int* __restrict__ bins,
+    float* __restrict__ cdf,            // 3 * kEqBins, persistent
+    float* __restrict__ stats,          // 8 floats
+    long long n_pixels,
+    float clip_limit, float ema_alpha, int reset
+) {
+    __shared__ float sh[kEqBins];
+    __shared__ float s_total, s_clip_total;
+    __shared__ int   s_hi_bin, s_lo_bin;
+    const int tid = threadIdx.x;
+
+    float nonzero_total[3];
+
+    for (int ch = 0; ch < 3; ch++) {
+        float raw = (float)bins[ch * kEqBins + tid];
+
+        // total
+        sh[tid] = raw;
+        __syncthreads();
+        for (int off = kEqBins / 2; off > 0; off >>= 1) {
+            if (tid < off) sh[tid] += sh[tid + off];
+            __syncthreads();
+        }
+        if (tid == 0) s_total = sh[0];
+        __syncthreads();
+        const float total = s_total;
+        nonzero_total[ch] = total;
+
+        // highest occupied bin -> approximate channel max (upper bin edge)
+        sh[tid] = (raw > 0.0f) ? (float)tid : -1.0f;
+        __syncthreads();
+        for (int off = kEqBins / 2; off > 0; off >>= 1) {
+            if (tid < off) sh[tid] = fmaxf(sh[tid], sh[tid + off]);
+            __syncthreads();
+        }
+        if (tid == 0) s_hi_bin = (int)sh[0];
+        __syncthreads();
+        const int hi = s_hi_bin;
+        if (tid == 0 && stats)
+            stats[ch] = (hi >= 0) ? exp2f(((float)hi + 1.0f) * 0.125f) : 1.0f;
+
+        // lowest occupied bin
+        sh[tid] = (raw > 0.0f) ? (float)tid : (float)kEqBins;
+        __syncthreads();
+        for (int off = kEqBins / 2; off > 0; off >>= 1) {
+            if (tid < off) sh[tid] = fminf(sh[tid], sh[tid + off]);
+            __syncthreads();
+        }
+        if (tid == 0) s_lo_bin = (int)sh[0];
+        __syncthreads();
+        const int lo = s_lo_bin;
+        const float span = (float)max(hi - lo + 1, 1);
+
+        // clip + redistribute within [lo, hi]
+        // (clip_limit = 1 -> flat occupied bins -> pure log-density display)
+        float val;
+        if (total <= 0.0f) {
+            val = 1.0f;   // empty channel: identity ramp
+        } else {
+            float cap = clip_limit * total / span;
+            float clipped = fminf(raw, cap);
+            sh[tid] = raw - clipped;     // excess
+            __syncthreads();
+            for (int off = kEqBins / 2; off > 0; off >>= 1) {
+                if (tid < off) sh[tid] += sh[tid + off];
+                __syncthreads();
+            }
+            if (tid == 0) s_clip_total = sh[0];
+            __syncthreads();
+            const bool in_span = (tid >= lo) && (tid <= hi);
+            val = in_span ? (clipped + s_clip_total / span) : 0.0f;
+        }
+
+        // inclusive prefix sum (Hillis-Steele)
+        sh[tid] = val;
+        __syncthreads();
+        for (int off = 1; off < kEqBins; off <<= 1) {
+            float t = (tid >= off) ? sh[tid - off] : 0.0f;
+            __syncthreads();
+            sh[tid] += t;
+            __syncthreads();
+        }
+        const float denom = fmaxf(sh[kEqBins - 1], 1e-9f);
+        float c = sh[tid] / denom;
+
+        // temporal smoothing
+        float prev = cdf[ch * kEqBins + tid];
+        cdf[ch * kEqBins + tid] = reset ? c : prev + ema_alpha * (c - prev);
+        __syncthreads();
+
+        bins[ch * kEqBins + tid] = 0;    // scratch ready for next frame
+    }
+
+    if (tid == 0 && stats) {
+        stats[3] = (n_pixels > 0)
+                 ? (nonzero_total[0] / (float)n_pixels) : 0.0f;
+        stats[4] = nonzero_total[0];
+        stats[5] = nonzero_total[1];
+        stats[6] = nonzero_total[2];
+        stats[7] = 0.0f;
+    }
+}
+
+// ---------------- tone map ----------------
+
+__global__ void k_tonemap(
+    const unsigned long long* __restrict__ hist,
+    float* __restrict__ out,
+    int W, int H,
+    const float* __restrict__ cdf,
+    const float* __restrict__ stats,
+    float eq_strength, float exposure, float gamma,
+    float norm_floor, float shared_max_blend
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    size_t idx = ((size_t)y * W + x) * 4;
+
+    // Reference normalisation (approx per-channel max from the EQ stats,
+    // optional shared-max hybrid, floor in unit-orbit counts).
+    const float floor_eff = norm_floor * (float)kHistScale;
+    float max_r = fmaxf(stats[0], floor_eff);
+    float max_g = fmaxf(stats[1], floor_eff);
+    float max_b = fmaxf(stats[2], floor_eff);
+    float shared = fmaxf(max_r, fmaxf(max_g, max_b));
+    float ref_r = max_r + (shared - max_r) * shared_max_blend;
+    float ref_g = max_g + (shared - max_g) * shared_max_blend;
+    float ref_b = max_b + (shared - max_b) * shared_max_blend;
+
+    const float eq_gamma = fmaxf(gamma, 0.05f) * 0.25f;   // gamma=4 -> 1.0
+
+    float rgb[3];
+    const float refs[3] = { ref_r, ref_g, ref_b };
+    #pragma unroll
+    for (int ch = 0; ch < 3; ch++) {
+        unsigned long long v = hist[idx + ch];
+        if (v == 0) { rgb[ch] = 0.0f; continue; }
+
+        // reference curve
+        float t = fminf(fmaxf(((float)v * exposure) / refs[ch], 0.0f), 1.0f);
+        float toned_ref = 1.0f - powf(1.0f - t, gamma);
+
+        // equalised value: interpolate the smoothed CDF in log2 space
+        float xbin = log2f((float)v + 1.0f) * 8.0f;
+        int b = min((int)xbin, kEqBins - 1);
+        float fracb = xbin - (float)b;
+        float c0 = (b > 0) ? cdf[ch * kEqBins + b - 1] : 0.0f;
+        float c1 = cdf[ch * kEqBins + b];
+        float t_eq = c0 + (c1 - c0) * fminf(fracb, 1.0f);
+        float toned_eq = powf(fminf(fmaxf(t_eq, 0.0f), 1.0f), eq_gamma);
+
+        rgb[ch] = toned_ref + (toned_eq - toned_ref) * eq_strength;
+    }
+
+    out[idx + 0] = rgb[0];
+    out[idx + 1] = rgb[1];
+    out[idx + 2] = rgb[2];
+    out[idx + 3] = 1.0f;
+}
+
+__global__ void k_float4_to_rgba8(
+    const float* __restrict__ in,
+    unsigned int* __restrict__ out,
+    int W, int H
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    size_t i = (size_t)y * W + x;
+    size_t fi = i * 4;
+    unsigned int r = (unsigned int)fminf(fmaxf(in[fi + 0] * 255.0f + 0.5f, 0.0f), 255.0f);
+    unsigned int g = (unsigned int)fminf(fmaxf(in[fi + 1] * 255.0f + 0.5f, 0.0f), 255.0f);
+    unsigned int b = (unsigned int)fminf(fmaxf(in[fi + 2] * 255.0f + 0.5f, 0.0f), 255.0f);
+    out[i] = r | (g << 8) | (b << 16) | (255u << 24);
+}
+
+__global__ void k_halve_u32(unsigned int* p, long long n) {
+    long long i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] >>= 1;
+}
+
+__global__ void k_halve_u64(unsigned long long* p, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < n; i += (long long)gridDim.x * blockDim.x) p[i] >>= 1;
 }
 
 }  // namespace
 
 namespace buddhabrot {
 
-unsigned int* alloc_hist(int width, int height) {
-    // 4 u32 per pixel + 3 u32 max-slots tail (one extra at end for alignment).
-    size_t element_count = (size_t)width * height * 4 + 4;
-    unsigned int* p = nullptr;
-    CK(cudaMalloc(&p, sizeof(unsigned int) * element_count));
-    CK(cudaMemset(p, 0, sizeof(unsigned int) * element_count));
+unsigned long long* alloc_hist(int width, int height) {
+    size_t count = (size_t)width * height * 4;
+    unsigned long long* p = nullptr;
+    CK(cudaMalloc(&p, sizeof(unsigned long long) * count));
+    CK(cudaMemset(p, 0, sizeof(unsigned long long) * count));
     return p;
 }
 
-void free_hist(unsigned int* d_hist) {
+void free_hist(unsigned long long* d_hist) {
     if (d_hist) cudaFree(d_hist);
 }
 
-void zero_hist(unsigned int* d_hist, int width, int height) {
+void zero_hist(unsigned long long* d_hist, int width, int height, cudaStream_t stream) {
     if (!d_hist) return;
-    size_t element_count = (size_t)width * height * 4 + 4;
-    cudaMemset(d_hist, 0, sizeof(unsigned int) * element_count);
+    cudaMemsetAsync(d_hist, 0, sizeof(unsigned long long) * (size_t)width * height * 4, stream);
 }
 
-void launch_uniform(const LaunchParams& p) {
-    ensure_events();
-    cudaEventRecord(g_t0);
-    // Convert "scale" (vertical half-extent in real-axis units) → view_y_span.
-    // Reference uses span (full height) = 4 by default. Our app's `scale` is
-    // the half-extent so view_y_span = 2 * scale.
-    const float view_y_span = (float)(2.0 * p.scale);
-    const float aspect = (float)p.width / (float)p.height;
-    // Buddha-canonical orientation: rotation = π/2.
-    const float rot = 1.5707963267948966f;
-    const float cos_nr = cosf(-rot);
-    const float sin_nr = sinf(-rot);
-    // Reference defaults: sample disk radius=2.5 centred at origin, uniform-area.
-    const float sample_cx = 0.0f, sample_cy = 0.0f, sample_radius = 2.5f;
-    const int   uniform_area = 1;
-    const float bailout_radius_sq = 16.0f;
-    const int   anti = 0;
-
-    int total_threads = p.blocks * p.threads_per_block;
-    int spt = p.orbits_per_thread > 0 ? p.orbits_per_thread : 1;
-    k_sample<<<p.blocks, p.threads_per_block>>>(
-        p.d_hist, p.width, p.height,
-        spt, p.rng_seed,
-        p.budget_r, p.budget_g, p.budget_b,
-        sample_cx, sample_cy, sample_radius, uniform_area,
-        (float)p.center_re, (float)p.center_im, cos_nr, sin_nr,
-        view_y_span, aspect,
-        bailout_radius_sq, anti
-    );
-    (void)total_threads;
-    cudaEventRecord(g_t1);
-    cudaEventSynchronize(g_t1);
-    float ms = 0.f;
-    cudaEventElapsedTime(&ms, g_t0, g_t1);
-    g_last_ms = ms;
+void halve_hist(unsigned long long* d_hist, int width, int height, cudaStream_t stream) {
+    if (!d_hist) return;
+    const long long n = (long long)width * height * 4;
+    k_halve_u64<<<1024, 256, 0, stream>>>(d_hist, n);
 }
 
-// MH sampling — gated on zoom in renderer. At zoom ≈ 1× this is unused; at
-// zoom > 2× the renderer mixes uniform + MH; at zoom > 10× MH dominates.
-
-MHChainState* alloc_chains(int n) {
-    MHChainState* p = nullptr;
-    CK(cudaMalloc(&p, sizeof(MHChainState) * (size_t)n));
+unsigned int* alloc_imap() {
+    unsigned int* p = nullptr;
+    CK(cudaMalloc(&p, sizeof(unsigned int) * kImapCells));
+    CK(cudaMemset(p, 0, sizeof(unsigned int) * kImapCells));
     return p;
 }
-void free_chains(MHChainState* d_chains) { if (d_chains) cudaFree(d_chains); }
 
-void init_chains(MHChainState* d_chains, int n, uint32_t seed,
-                 double center_re, double center_im, double scale,
-                 int width, int height,
-                 int budget_max) {
-    const float view_y_span = (float)(2.0 * scale);
-    const float aspect = (float)width / (float)height;
-    const float rot = 1.5707963267948966f;
-    const float cos_nr = cosf(-rot), sin_nr = sinf(-rot);
+void free_imap(unsigned int* d_map) { if (d_map) cudaFree(d_map); }
+
+void zero_imap(unsigned int* d_map, cudaStream_t stream) {
+    if (!d_map) return;
+    cudaMemsetAsync(d_map, 0, sizeof(unsigned int) * kImapCells, stream);
+}
+
+void halve_imap(unsigned int* d_map, int n, cudaStream_t stream) {
+    if (!d_map || n <= 0) return;
     const int tpb = 256;
     const int blocks = (n + tpb - 1) / tpb;
-    k_mh_init<<<blocks, tpb>>>(
-        d_chains, n, seed, budget_max,
-        0.0f, 0.0f, 2.5f,                        // sample disk
-        (float)center_re, (float)center_im,
-        cos_nr, sin_nr,
-        view_y_span, aspect,
-        16.0f,                                   // bailout |z|² > 16
-        width, height
-    );
-    CK(cudaDeviceSynchronize());
+    k_halve_u32<<<blocks, tpb, 0, stream>>>(d_map, n);
 }
-
-void launch_mh(const LaunchParams& p, MHChainState* d_chains, int n_chains) {
-    ensure_events();
-    cudaEventRecord(g_t0);
-    const float view_y_span = (float)(2.0 * p.scale);
-    const float aspect = (float)p.width / (float)p.height;
-    const float rot = 1.5707963267948966f;
-    const float cos_nr = cosf(-rot), sin_nr = sinf(-rot);
-    const float sample_radius = 2.5f;
-    const float bailout_sq = 16.0f;
-
-    // Mutation sigmas: sigma_small ~ a few pixels in c-space at current zoom;
-    // sigma_large ~ figure-feature scale (one bulb diameter at default zoom).
-    // Both scale with view_y_span so MH adapts to zoom level.
-    const float sigma_small = fmaxf(view_y_span * 0.005f, 1e-7f);
-    const float sigma_large = fminf(view_y_span * 0.20f, sample_radius * 0.5f);
-
-    const int tpb = p.threads_per_block > 0 ? p.threads_per_block : 256;
-    const int blocks = (n_chains + tpb - 1) / tpb;
-    int spt = p.orbits_per_thread > 0 ? p.orbits_per_thread : 1;
-    k_mh_step<<<blocks, tpb>>>(
-        d_chains, n_chains,
-        p.d_hist, p.width, p.height,
-        spt,
-        p.budget_r, p.budget_g, p.budget_b,
-        0.0f, 0.0f, sample_radius,
-        sigma_small, sigma_large,
-        (float)p.center_re, (float)p.center_im,
-        cos_nr, sin_nr,
-        view_y_span, aspect,
-        bailout_sq
-    );
-    cudaEventRecord(g_t1);
-    cudaEventSynchronize(g_t1);
-    float ms = 0.f;
-    cudaEventElapsedTime(&ms, g_t0, g_t1);
-    g_last_ms = ms;
-}
-
-void reduce_max(const unsigned int* d_hist, int width, int height, unsigned int* d_max3) {
-    cudaMemcpy(d_max3, d_hist + (size_t)width * height * 4, sizeof(unsigned int) * 3,
-               cudaMemcpyDeviceToDevice);
-}
-
-// ---------- CUDA-side tone-map (replaces the GLSL fragment shader) ----------
 
 namespace {
-
-__global__ void k_tonemap(
-    const unsigned int* __restrict__ hist,
-    float* __restrict__ out,
-    int W, int H,
-    float ref_r, float ref_g, float ref_b,
-    float exposure, float gamma
-) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int idx = (y * W + x) * 4;
-    float r = (float)hist[idx + 0] * exposure;
-    float g = (float)hist[idx + 1] * exposure;
-    float b = (float)hist[idx + 2] * exposure;
-    float tr = fminf(fmaxf(r / ref_r, 0.0f), 1.0f);
-    float tg = fminf(fmaxf(g / ref_g, 0.0f), 1.0f);
-    float tb = fminf(fmaxf(b / ref_b, 0.0f), 1.0f);
-    // Reference tone curve: 1 - (1 - t)^gamma.
-    float cr = 1.0f - powf(1.0f - tr, gamma);
-    float cg = 1.0f - powf(1.0f - tg, gamma);
-    float cb = 1.0f - powf(1.0f - tb, gamma);
-    int oi = idx;  // float4 output, same stride
-    out[oi + 0] = cr;
-    out[oi + 1] = cg;
-    out[oi + 2] = cb;
-    out[oi + 3] = 1.0f;
+SampleDev make_sample_dev(const buddhabrot::SampleParams& p);
 }
 
-__global__ void k_float4_to_rgba8(
-    const float* __restrict__ in,
-    unsigned int* __restrict__ out,    // packed RGBA8 in u32-per-pixel
-    int W, int H
-) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int i = y * W + x;
-    int fi = i * 4;
-    unsigned int r = (unsigned int)fminf(fmaxf(in[fi + 0] * 255.0f + 0.5f, 0.0f), 255.0f);
-    unsigned int g = (unsigned int)fminf(fmaxf(in[fi + 1] * 255.0f + 0.5f, 0.0f), 255.0f);
-    unsigned int b = (unsigned int)fminf(fmaxf(in[fi + 2] * 255.0f + 0.5f, 0.0f), 255.0f);
-    unsigned int a = 255u;
-    out[i] = r | (g << 8) | (b << 16) | (a << 24);
+void launch_sample(const SampleParams& p) {
+    SampleDev d = make_sample_dev(p);
+    const int tpb = 256;
+    const int blocks = 1024;
+    long long total = p.total_samples > 0 ? p.total_samples : 1;
+    int spt = (int)((total + (long long)tpb * blocks - 1) / ((long long)tpb * blocks));
+    if (spt < 1) spt = 1;
+    d.samples_per_thread = spt;
+
+    if (p.use_ds) k_sample<true ><<<blocks, tpb, 0, p.stream>>>(d);
+    else          k_sample<false><<<blocks, tpb, 0, p.stream>>>(d);
 }
 
+namespace {
+SampleDev make_sample_dev(const buddhabrot::SampleParams& p) {
+    SampleDev d{};
+    d.hist = p.d_hist;
+    d.view.cx = p.center_re;
+    d.view.cy = p.center_im;
+    d.view.half_h = p.scale;
+    d.view.half_w = p.scale * ((double)p.width / (double)p.height);
+    d.view.sx = (double)p.width  / (2.0 * d.view.half_w);
+    d.view.sy = (double)p.height / (2.0 * d.view.half_h);
+    d.view.W = p.width;
+    d.view.H = p.height;
+    d.budget_r = p.budget_r;
+    d.budget_g = p.budget_g;
+    d.budget_b = p.budget_b;
+    d.max_iter = std::max(p.budget_r, std::max(p.budget_g, p.budget_b));
+    d.seed = p.rng_seed;
+
+    // Normalise alphas defensively; a component without tables is folded into
+    // uniform so the kernel's draw and density always agree.
+    float au = p.alpha_uniform, ag = p.alpha_global, av = p.alpha_view;
+    if (!p.d_prob_global || !p.d_alias_global || !p.d_thresh_global) { au += ag; ag = 0; }
+    if (!p.d_prob_view   || !p.d_alias_view   || !p.d_thresh_view)   { au += av; av = 0; }
+    float asum = au + ag + av;
+    if (asum <= 0.0f) { au = 1.0f; ag = av = 0.0f; asum = 1.0f; }
+    d.alpha_uniform = au / asum;
+    d.alpha_global  = ag / asum;
+    d.alpha_view    = av / asum;
+    d.prob_global   = p.d_prob_global;
+    d.alias_global  = p.d_alias_global;
+    d.thresh_global = p.d_thresh_global;
+    d.prob_view     = p.d_prob_view;
+    d.alias_view    = p.d_alias_view;
+    d.thresh_view   = p.d_thresh_view;
+    d.cell_slot     = p.d_cell_slot;
+    d.prob_sub      = p.d_prob_sub;
+    d.alias_sub     = p.d_alias_sub;
+    d.thresh_sub    = p.d_thresh_sub;
+    d.sub_counts    = p.d_sub_counts;
+    d.imap_global   = p.d_imap_global;
+    d.imap_view     = p.d_imap_view;
+    d.ring          = p.d_ring;
+    d.ring_meta     = p.d_ring_meta;
+    d.mh_stats      = p.d_mh_stats;
+    d.mis_share     = p.mis_share;
+    d.inv_b         = p.inv_b;
+    return d;
+}
 }  // namespace
 
+MhChain* alloc_mh_chains() {
+    MhChain* p = nullptr;
+    CK(cudaMalloc(&p, sizeof(MhChain) * (size_t)kMhChains));
+    CK(cudaMemset(p, 0, sizeof(MhChain) * (size_t)kMhChains));
+    return p;
+}
+void free_mh_chains(MhChain* p) { if (p) cudaFree(p); }
+
+double2* alloc_ring() {
+    double2* p = nullptr;
+    CK(cudaMalloc(&p, sizeof(double2) * (size_t)kRingSize));
+    CK(cudaMemset(p, 0, sizeof(double2) * (size_t)kRingSize));
+    return p;
+}
+void free_ring(double2* p) { if (p) cudaFree(p); }
+
+unsigned int* alloc_ring_meta() {
+    unsigned int* p = nullptr;
+    CK(cudaMalloc(&p, sizeof(unsigned int) * 2));
+    CK(cudaMemset(p, 0, sizeof(unsigned int) * 2));
+    return p;
+}
+void free_ring_meta(unsigned int* p) { if (p) cudaFree(p); }
+
+unsigned long long* alloc_mh_stats() {
+    unsigned long long* p = nullptr;
+    CK(cudaMalloc(&p, sizeof(unsigned long long) * 2));
+    CK(cudaMemset(p, 0, sizeof(unsigned long long) * 2));
+    return p;
+}
+void free_mh_stats(unsigned long long* p) { if (p) cudaFree(p); }
+
+void launch_mh(const MhParams& p) {
+    MhDev d{};
+    d.base = make_sample_dev(p.sampler);
+    d.base.seed = p.sampler.rng_seed ^ 0x9E3779B9u;   // decorrelate from sampler
+    // The miner never pushes the ring or the b stats (it would feed back its
+    // own equilibrium); it reads the ring through its own pointers.
+    d.base.ring = nullptr;
+    d.base.ring_meta = nullptr;
+    d.base.mh_stats = nullptr;
+    d.epoch = p.epoch;
+    d.chains = p.d_chains;
+    d.ring = p.d_ring;
+    d.ring_meta = p.d_ring_meta;
+    int spc = (int)(p.total_steps / kMhChains);
+    d.steps_per_chain = spc < 1 ? 1 : spc;
+
+    const int tpb = 256;
+    const int blocks = (kMhChains + tpb - 1) / tpb;
+    if (p.sampler.use_ds) k_mh<true ><<<blocks, tpb, 0, p.sampler.stream>>>(d);
+    else                  k_mh<false><<<blocks, tpb, 0, p.sampler.stream>>>(d);
+}
+
+void launch_eq_build(const EqParams& p) {
+    const long long n_pixels = (long long)p.width * p.height;
+    const int tpb = 256;
+    int blocks = (int)std::min<long long>((n_pixels + tpb - 1) / tpb, 1024);
+    k_eq_accum<<<blocks, tpb, 0, p.stream>>>(p.d_hist, n_pixels, p.d_bins);
+    k_eq_finalize<<<1, kEqBins, 0, p.stream>>>(
+        p.d_bins, p.d_cdf, p.d_stats, n_pixels,
+        p.clip_limit, p.ema_alpha, p.reset ? 1 : 0);
+}
+
 void launch_tonemap_to_float4(const TonemapParams& p) {
-    // Hybrid normalisation: blend per-channel max with shared (max of all three)
-    // based on caller-supplied use_shared_max factor in [0, 1]:
-    //   0 → pure per-channel (matches reference; natural emergent colour)
-    //   1 → pure shared scalar (kills R-channel dominance at zoom)
-    // The renderer picks a value as a function of zoom — small at zoom=1 to
-    // preserve the blue-teal natural tint, large at deep zoom to stop R from
-    // turning the image yellow-banana when MH chains find long orbits.
-    float floor_v = p.norm_floor > 0.0f ? p.norm_floor : 1.0f;
-    unsigned int gm = p.max_r;
-    if (p.max_g > gm) gm = p.max_g;
-    if (p.max_b > gm) gm = p.max_b;
-    float gmv = fmaxf((float)gm, floor_v);
-    float per_r = fmaxf((float)p.max_r, floor_v);
-    float per_g = fmaxf((float)p.max_g, floor_v);
-    float per_b = fmaxf((float)p.max_b, floor_v);
-    float t = (float)p.use_shared_max;   // [0, 1] blend factor (caller sets it)
-    if (t < 0.0f) t = 0.0f;
-    if (t > 1.0f) t = 1.0f;
-    float ref_r = per_r * (1.0f - t) + gmv * t;
-    float ref_g = per_g * (1.0f - t) + gmv * t;
-    float ref_b = per_b * (1.0f - t) + gmv * t;
     dim3 block(16, 16);
     dim3 grid((p.width + block.x - 1) / block.x, (p.height + block.y - 1) / block.y);
-    k_tonemap<<<grid, block>>>(p.d_hist, p.d_out, p.width, p.height,
-                                ref_r, ref_g, ref_b, p.exposure, p.gamma);
+    k_tonemap<<<grid, block, 0, p.stream>>>(
+        p.d_hist, p.d_out, p.width, p.height,
+        p.d_cdf, p.d_stats,
+        p.eq_strength, p.exposure, p.gamma, p.norm_floor, p.shared_max_blend);
 }
 
 void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
-                            int width, int height) {
+                            int width, int height, cudaStream_t stream) {
     dim3 block(16, 16);
     dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
-    k_float4_to_rgba8<<<grid, block>>>(d_in, d_out_rgba8, width, height);
+    k_float4_to_rgba8<<<grid, block, 0, stream>>>(d_in, d_out_rgba8, width, height);
 }
-
-double last_kernel_ms() { return g_last_ms; }
 
 }  // namespace buddhabrot

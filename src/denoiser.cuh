@@ -6,6 +6,7 @@
 // Lifecycle: init() once, denoise() per frame, shutdown() at exit.
 
 #include <cstdint>
+#include <cuda_runtime.h>
 
 namespace denoiser {
 
@@ -13,10 +14,11 @@ namespace denoiser {
 // Returns false on failure (no OptiX driver, GPU lacks tensor cores, etc.).
 bool init(int width, int height);
 
-// Denoise an HDR float4 RGBA image in place. Both input and output point at
-// device-side cudaMalloc buffers of `width*height*sizeof(float4)` bytes.
+// Denoise an HDR float4 RGBA image. Both input and output point at device-
+// side cudaMalloc buffers of `width*height*sizeof(float4)` bytes. Fully
+// async on `stream` — callers relying on completion must sync the stream.
 // `width`/`height` must equal what was passed to init() (or call resize()).
-bool denoise(const void* d_input_float4, void* d_output_float4);
+bool denoise(const void* d_input_float4, void* d_output_float4, cudaStream_t stream);
 
 void resize(int width, int height);
 

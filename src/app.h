@@ -15,6 +15,7 @@ struct ViewState {
     double scale = 2.0;         // half-extent; reference viewYSpan = 4 → half = 2
     int    palette = 0;         // unused with reference tone-map; kept for compat
     bool   paused = false;
+    bool   show_overlay = true;
     int    invalidate_frames = 0;
 
     // Tone-mapping (reference defaults: gamma=4, exposure boost ~1).

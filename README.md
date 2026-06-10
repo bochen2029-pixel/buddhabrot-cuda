@@ -6,7 +6,13 @@ The Buddhabrot is the *inverse* of the Mandelbrot: rather than colouring each pi
 
 The algorithm is a CUDA port of the WebGPU implementation at [TheCymaera/buddhabrot](https://github.com/TheCymaera/buddhabrot) ([live demo](https://heledron.com/misc/buddhabrot/)) — same view geometry, same per-step channel writes, same `1 − (1−t)^γ` tone-map, same disk-of-radius-2.5 c-sampling. Faster, because: native CUDA + RTX 40/50-class GPU + no browser overhead.
 
-**v3 additions** (over the reference): Metropolis-Hastings importance sampling kicks in above zoom 2× to keep deep zoom usable; an NVIDIA OptiX 9.1 HDR denoiser cleans up MH noise in real time; the GLSL tone-map shader is replaced with a CUDA `k_tonemap` kernel that hybridises per-channel-max and shared-max normalization to keep hue stable across zoom levels.
+**v4** (current) rebuilds sampling and display around three ideas:
+
+1. **Guided importance sampling, exactly weighted.** c-values are drawn from a defensive mixture — uniform disk + a global boundary map + a view-hit map with a sub-cell refinement layer — via alias tables rebuilt continuously on a worker thread. Every deposit is weighted by the inverse mixture density, so the histogram stays an unbiased estimate of the reference measure no matter how aggressive the guiding (this is what fixed the v2/v3 sepia drift at zoom). Above zoom 50× a Metropolis "miner" walks 131k chains around discovered viewport-crossing orbits with log-uniform mutation radii, MIS-balanced (Veach) against the mixture stream.
+2. **Adaptive contrast.** Display normalisation is per-channel histogram equalisation over log₂ bins (Ward Larson-style clip; clip=1 is pure log-density display), temporally smoothed, blended in by zoom — the canonical zoom-1 look is preserved exactly, and a 30× view that was near-black in v3 now uses the full tonal range in seconds.
+3. **A frame loop that never blocks.** Two prioritised CUDA streams: presentation never waits on accumulation (143 fps vsync-locked where v3 ran 41), and view changes crossfade from a reprojection of the previous image instead of flashing black. Orbit throughput roughly doubled (755M orbits/s at 1080p zoom 1) via Brent periodicity bailout and removal of a global atomicMax from the deposit path.
+
+Deep zoom: float32 orbits to ~2×10³, double-single (df64) past that, usable to ~10¹¹ zoom. The v3 OptiX HDR denoiser remains available (default on for headless stills, off interactively).
 
 ---
 
@@ -36,14 +42,17 @@ The `--output` flag triggers headless mode: no window opens, the renderer accumu
 
 | Input | Action |
 |---|---|
-| **Mouse wheel** | Zoom (cursor-anchored) |
+| **Mouse wheel** | Zoom (cursor-anchored, crossfades from the previous view) |
 | **Left-drag** | Pan |
 | **R** | Reset view |
 | **P** | Pause sampling |
-| **Space** | Cycle palette (currently single mode) |
 | **F** | Toggle ImGui overlay |
 | **Esc** | Quit |
-| **exposure / gamma sliders** | Live tone-map tuning |
+| **auto contrast** | Zoom-adaptive histogram equalisation (uncheck for a manual `equalise` slider) |
+| **contrast** | EQ clip limit: 1 = log-density display, higher = stronger equalisation |
+| **guided sampling** | Toggle the importance maps + Metropolis miner |
+| **AI denoise** | OptiX HDR denoiser (costs ~1–2 ms/frame) |
+| **exposure / gamma** | Reference-curve tuning (gamma also shapes the EQ output) |
 
 ## CLI flags
 
@@ -57,6 +66,13 @@ The `--output` flag triggers headless mode: no window opens, the renderer accumu
 | `--exposure F` | 1.0 | multiplier on raw before normalising; ≥ 5 brightens high-res renders |
 | `--gamma F` | 4.0 | exponent in `1 − (1−t)^γ`; reference uses 4 |
 | `--output PATH.png` | (interactive) | switches to headless render-to-PNG |
+| `--eq F` | auto | adaptive-contrast strength 0..1; default ramps 0→1 over zoom 1.2→3 |
+| `--clip F` | 4.0 | EQ clip limit; 1 = pure log-density display |
+| `--denoise 0\|1` | 0 interactive / 1 headless | OptiX HDR denoiser |
+| `--no-guide` | off | disable guided sampling (pure uniform reference behaviour) |
+| `--bench N` | off | interactive: auto-quit after N frames, print fps stats |
+
+Headless renders at scale < 0.05 run a staged zoom-in warmup first (powers of 4 down to the target), exercising the view-map inheritance that bootstraps deep views.
 
 ### Notes on `--exposure`
 
@@ -70,19 +86,20 @@ The renderer uses the canonical Buddhabrot orientation: rotation = π/2 (CCW), s
 
 On RTX 4070 Ti SUPER, Windows 11:
 
-| Resolution | Frames | Time | Output |
-|---|---|---|---|
-| 1080×1300 (portrait) | 6000 | ~70 s | converges to clean image |
-| 4096×4096 | 12000 | ~135 s | high quality |
-| 7680×7680 (8K square) | 30000 | ~310 s | showcase quality, exposure≈5 to brighten |
-| 1920×1080 (interactive) | continuous | 60 fps | smooth real-time |
+| Scenario | Result |
+|---|---|
+| 1920×1080 interactive, zoom 1 | 143 fps (vsync-locked at 144 Hz), ~755M orbits/s |
+| zoom ~40× | full-contrast structure within seconds of holding still |
+| zoom ~500× | crowned mini-brots + nebular detail in tens of seconds |
+| zoom 10³–10⁴× | converges over minutes (crossing discovery is the bound); the flywheel keeps integrating |
+| 8K headless | as v3; use `--exposure`/`--eq` to taste |
 
 ## Dist contents
 
-- `buddhabrot.exe` (~1.5 MB) — the binary
-- `buddha_8k.png` (~140 MB) — 8K square reference render
-- `showcase_4k.png` (~26 MB) — 4K square at default exposure
-- `showcase_1080p.png` (~1.7 MB) — 1080p portrait
+- `buddhabrot_v4_guided.exe` — current binary (guided sampling + adaptive contrast)
+- `buddhabrot_v1_reference.exe` / `_v2_mh.exe` / `_v3_optix.exe` — version archive
+- `buddha_4k_wallpaper.png` — 4K showcase render
+- `v4_control_1x.png`, `v4_test_42x.png`, `v4_test_500x.png` — v4 verification renders
 
 ## Build from source
 
@@ -123,24 +140,25 @@ Fragment shader: tone-map (1 - (1-t)^γ)  →  default framebuffer (interactive)
                                                 stb_image_write → PNG
 ```
 
-CUDA kernel:
-- Sample c uniformly in disk(centre=(0,0), radius=2.5) at zoom≤2; switch to Metropolis-Hastings chain mutation at zoom>2.
-- Iterate z = z² + c with bailout |z|² > 16, max iter = 1000.
-- If escaped: replay orbit, at each step i increment R if i ≤ 1000, G if i ≤ 100, B if i ≤ 10.
-- Atomic-add to uint32 histogram. Atomic-max maintained in tail of buffer.
+CUDA sampling (v4, `src/buddhabrot.cu` + `src/guide.cpp`):
+- Draw c from a defensive mixture: uniform disk(0, r=2.5) ⊕ global boundary map ⊕ view-hit map (1024² cells, 32² sub-maps on the 128 hottest cells), alias tables rebuilt ~3×/s on a worker thread. Below zoom 1.5 the mixture is pure uniform — reference behaviour.
+- Iterate z = z² + c, bailout |z|² > 16, Brent periodicity bailout for interiors; budgets 1000/100/10 scaled by √(zoom/100). df64 orbits below scale 1e-3; pixel projection always double, rotation an exact axis swap.
+- If escaped: replay; at step i deposit into R if i ≤ budget_r, G/B likewise — weighted by kHistScale·p_u(c)/p_mix(c) (stochastic rounding, uint64 histogram). Unbiased under any guiding.
+- Above zoom 50: Metropolis miner chains walk around discovered crossings (log-uniform radii over 8 decades), both streams' deposits MIS-weighted by the balance heuristic.
 
 The per-step channel-write logic is the conceptual core of the natural-color emergence: long orbits fill R, brief orbits fill all three. Yellow/orange highlights, teal-grey shadows.
 
-### v3 post-process pipeline
+### v4 display pipeline
 
 ```
-hist (RGBA32UI)
-  → reduce_max
-  → k_tonemap         (hybrid per-channel/shared-max, zoom-adaptive)
-  → OptiX HDR denoise (single-frame, no albedo/normal guides)
-  → k_float4_to_rgba8 (pack to display tex format)
-  → GL PBO → glTexSubImage2D → display quad
+hist (uint64 RGBA)
+  → k_eq_accum/finalize  (per-channel log2 histogram → clipped, smoothed CDF + stats)
+  → k_tonemap            (blend: reference curve ↔ histogram equalisation, by zoom)
+  → OptiX HDR denoise    (optional)
+  → k_float4_to_rgba8    → GL PBO → composite shader (live ⊕ reprojected previous view)
 ```
+
+Two CUDA streams: accumulation free-runs on a low-priority stream; the display chain runs per-frame on a high-priority stream and never waits for sampling. No device-wide syncs anywhere in the frame loop.
 
 OptiX integration is via function-table dispatch (`optixInit()` from `optix_stubs.h`) — no `.lib` link, the loader pulls `nvoptix.dll` from the NVIDIA driver at runtime. CMake auto-detects the OptiX SDK at `C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.1.0/include`; if absent, denoising is compiled out and the renderer falls back to direct passthrough.
 

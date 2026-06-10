@@ -105,13 +105,18 @@ target_compile_options(imgui PRIVATE
 )
 
 # ---------- buddhabrot executable ----------
+# perturbation.{cu,cuh} are parked out of the build: the single-reference
+# perturbation design cannot work for Buddhabrot (contributing c-values are
+# spread along the whole M-set boundary, so deltas are O(1) and the scheme
+# degenerates to plain f32). Deep zoom is handled by df64 orbit iteration in
+# buddhabrot.cu instead. See BUILD_LOG.md 2026-06-10.
 set(BUDDHABROT_SOURCES
     src/main.cpp
     src/app.cpp
     src/renderer.cpp
     src/ui.cpp
+    src/guide.cpp
     src/buddhabrot.cu
-    src/perturbation.cu
 )
 if(BUDDHABROT_HAS_OPTIX)
     list(APPEND BUDDHABROT_SOURCES src/denoiser.cu)

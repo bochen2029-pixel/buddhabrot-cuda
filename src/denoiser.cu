@@ -122,7 +122,7 @@ void resize(int width, int height) {
     create_denoiser_for_size(width, height);
 }
 
-bool denoise(const void* d_input, void* d_output) {
+bool denoise(const void* d_input, void* d_output, cudaStream_t stream) {
     if (!g_ready) return false;
 
     OptixImage2D in = {};
@@ -148,14 +148,17 @@ bool denoise(const void* d_input, void* d_output) {
     params.hdrIntensity  = 0;
     params.hdrAverageColor = 0;
 
-    ORET(optixDenoiserInvoke(g_denoiser, g_stream, &params,
+    // Async on the caller's stream — the old per-frame cudaDeviceSynchronize
+    // here serialised the whole pipeline (and on the legacy default stream it
+    // stalled every other stream too). Stream ordering is all that's needed:
+    // the RGBA8 pack that consumes the output is enqueued on the same stream.
+    ORET(optixDenoiserInvoke(g_denoiser, (CUstream)stream, &params,
                              g_state, g_state_size,
                              &guide,
                              &layer, 1u,
                              0u, 0u,                     // input offset x/y
                              g_scratch, g_scratch_size),
          "optixDenoiserInvoke failed");
-    cudaDeviceSynchronize();
     return true;
 }
 

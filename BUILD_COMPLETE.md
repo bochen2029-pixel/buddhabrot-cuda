@@ -1,15 +1,18 @@
 # Buddhabrot CUDA — Build Complete
 
 **Operator:** Bo Chen
-**Build sessions:** 2026-05-07 (multiple — v1 reference port, v2 MH+auto-exposure, v3 OptiX denoiser + CUDA tone-map)
+**Build sessions:** 2026-05-07 (v1 reference port, v2 MH+auto-exposure, v3 OptiX denoiser + CUDA tone-map), 2026-06-10 (v4 guided sampling + adaptive contrast + async pipeline)
 **Repository:** `C:\Buddhabrot_CUDA\`
 **Algorithm reference:** [TheCymaera/buddhabrot](https://github.com/TheCymaera/buddhabrot) — WebGPU implementation, ported to CUDA.
 
 ## Versions
 
-- **v1** (commit `1c6cccc`) — Reference-aligned port: TheCymaera algorithm 1:1, pure uniform disk sampling, GLSL tone-map shader. Looks correct at zoom=1, slows down at zoom because uniform sampling rejects most orbits.
-- **v2** (commit `0b78117`) — Metropolis-Hastings importance sampling activated above zoom=2×, plus zoom-aware auto-exposure (`1/zoom^0.65`). Zoom usable, but at deep zoom the R-channel dominates (MH preferentially finds long orbits, which write 100× more to R than B).
-- **v3** (commit `084667f`) — OptiX 9.1 HDR denoiser as post-process; GLSL fragment shader replaced with CUDA `k_tonemap` kernel; zoom-adaptive blend between per-channel-max and shared-max normalization (preserves canonical blue/teal at zoom=1, suppresses single-channel saturation at zoom>10×).
+(History was rebased after the 2026-05-07 sessions; v1/v2/v3 live at commits `f2927c0`/`6e6c173`/`4c72e8b`.)
+
+- **v1** — Reference-aligned port: TheCymaera algorithm 1:1, pure uniform disk sampling, GLSL tone-map shader. Looks correct at zoom=1, slows down at zoom because uniform sampling rejects most orbits.
+- **v2** — Metropolis-Hastings importance sampling activated above zoom=2×, plus zoom-aware auto-exposure (`1/zoom^0.65`). Zoom usable, but at deep zoom the R-channel dominates (MH preferentially finds long orbits, which write 100× more to R than B — the deposits were unweighted, which overcounts a chain state by its own energy).
+- **v3** — OptiX 9.1 HDR denoiser as post-process; GLSL fragment shader replaced with CUDA `k_tonemap` kernel; zoom-adaptive blend between per-channel-max and shared-max normalization. Still max-normalised: at 30× zoom the display crushed to near-black even after billions of orbits, and the frame loop's blocking syncs held it at ~41 fps.
+- **v4** (current) — Unbiased guided sampling (defensive mixture over c-space maps + alias tables + exact inverse-density weights, uint64 histogram), Metropolis miner above 50× with Veach balance-heuristic MIS across both streams, per-channel histogram-equalisation display (Ward-style clipped CDF, zoom-blended so zoom-1 stays canonical), two-stream non-blocking frame loop with view-change reprojection crossfade, Brent periodicity bailout, exact 90° rotation, double projection + df64 orbits for deep zoom, staged warmup for headless deep starts. The 2026-06-02 perturbation experiment is parked out of the build — single-reference perturbation cannot serve Buddhabrot (contributing c-values span the whole boundary, so deltas are O(1)); a multi-reference-per-importance-pool variant is left as the open Phase-3 research idea. Measured: 41 → 143.6 fps (vsync-locked), 372M → 755M orbits/s, and the operator's near-black 30–40× views now render full-range in seconds.
 
 ---
 

@@ -120,10 +120,8 @@ void App::key_cb(GLFWwindow* w, int key, int /*scan*/, int action, int /*mods*/)
         case GLFW_KEY_P:
             self->view_.paused = !self->view_.paused;
             break;
-        case GLFW_KEY_SPACE:
-            self->view_.palette = (self->view_.palette + 1) % 3;
-            // No need to invalidate the histogram — palette is purely a
-            // display-side LUT; the underlying hits don't change.
+        case GLFW_KEY_F:
+            self->view_.show_overlay = !self->view_.show_overlay;
             break;
         default: break;
     }

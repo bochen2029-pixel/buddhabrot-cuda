@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +40,11 @@ struct CliArgs {
     int    palette = 0;            // unused, kept for ABI
     float  exposure = 1.0f;        // reference doesn't use exposure; pure normalize+gamma
     float  gamma    = 4.0f;
+    int    denoise = -1;           // -1 = default (off interactive, on headless)
+    float  eq      = -1.0f;        // -1 = auto (zoom-adaptive), else fixed [0,1]
+    float  clip    = 4.0f;         // EQ contrast clip limit
+    bool   no_guide = false;
+    int    bench   = 0;            // interactive: auto-quit after N frames, print fps
     std::string output;
     bool   help = false;
 };
@@ -61,8 +67,12 @@ void print_usage() {
         "  --center CX,CY          complex-plane centre (default -0.5,0)\n"
         "  --scale  S              vertical half-extent in real-axis units (default 1.5)\n"
         "  --palette MODE          nebulabrot | gold | warm (default gold)\n"
-        "  --exposure F            tone-map exposure (default 0.55, smaller = darker)\n"
-        "  --gamma F               tone-map gamma (default 1.10)\n"
+        "  --exposure F            reference-curve exposure (default 1.0)\n"
+        "  --gamma F               tone-map gamma (default 4.0)\n"
+        "  --eq F                  adaptive-contrast strength 0..1 (default: auto by zoom)\n"
+        "  --clip F                adaptive-contrast clip limit, 1=log-density (default 4)\n"
+        "  --denoise 0|1           OptiX AI denoise (default: off interactive, on headless)\n"
+        "  --no-guide              disable guided importance sampling\n"
         "  --output PATH.png       headless mode — write PNG and exit\n"
         "  --help                  print this and exit\n\n"
         "Notes:\n"
@@ -111,6 +121,11 @@ CliArgs parse_args(int argc, char** argv) {
         else if (arg == "--scale") a.scale = std::atof(next(i));
         else if (arg == "--exposure") a.exposure = (float)std::atof(next(i));
         else if (arg == "--gamma") a.gamma = (float)std::atof(next(i));
+        else if (arg == "--denoise") a.denoise = std::atoi(next(i));
+        else if (arg == "--eq") a.eq = (float)std::atof(next(i));
+        else if (arg == "--clip") a.clip = (float)std::atof(next(i));
+        else if (arg == "--no-guide") a.no_guide = true;
+        else if (arg == "--bench") a.bench = std::atoi(next(i));
         else if (arg == "--palette") {
             std::string p = next(i);
             if (p == "nebulabrot" || p == "rgb" || p == "0") a.palette = 0;
@@ -197,6 +212,16 @@ int main(int argc, char** argv) {
         glfwTerminate();
         return 4;
     }
+    // Denoise default: off interactive (costs ~2 ms/frame and the adaptive
+    // contrast keeps early noise unobjectionable), on for headless stills.
+    renderer.set_denoise_enabled(args.denoise >= 0 ? args.denoise != 0
+                                                   : !args.show_window);
+    if (args.eq >= 0.0f) {
+        renderer.set_eq_auto(false);
+        renderer.set_eq_strength(args.eq);
+    }
+    renderer.set_eq_clip(args.clip);
+    if (args.no_guide) renderer.set_guide_enabled(false);
     // Force the App to think the framebuffer is the requested size in headless
     // mode (so all view-math uses the right aspect even though the GL window is tiny).
     if (!args.show_window) {
@@ -223,6 +248,8 @@ int main(int argc, char** argv) {
             return 5;
         }
 
+        uint64_t bench_frames = 0;
+        double bench_t0 = 0.0, bench_worst_ms = 0.0;
         while (!glfwWindowShouldClose(window)) {
             glfwPollEvents();
             app.poll_input();
@@ -245,6 +272,23 @@ int main(int argc, char** argv) {
 
             glfwSwapBuffers(window);
             app.tick_frame_time();
+
+            if (args.bench > 0) {
+                bench_frames++;
+                if (bench_frames == 30) bench_t0 = glfwGetTime();   // skip warmup
+                if (bench_frames > 30) {
+                    bench_worst_ms = std::max(bench_worst_ms, app.last_frame_ms());
+                }
+                if (bench_frames >= (uint64_t)args.bench + 30) {
+                    double secs = glfwGetTime() - bench_t0;
+                    std::printf("[bench] %d frames in %.2f s = %.1f fps "
+                                "(worst frame %.2f ms, compute %.2f ms, %llurM orbits/s)\n",
+                                args.bench, secs, args.bench / secs, bench_worst_ms,
+                                renderer.last_compute_ms(),
+                                (unsigned long long)(renderer.orbits_per_sec() / 1'000'000));
+                    glfwSetWindowShouldClose(window, GLFW_TRUE);
+                }
+            }
         }
 
         ui.shutdown();
@@ -256,6 +300,30 @@ int main(int argc, char** argv) {
                     args.cx, args.cy, args.scale);
 
         const auto t_total_start = std::chrono::high_resolution_clock::now();
+
+        // Staged zoom-in warmup for deep starts. The guided sampler's view
+        // map lives in c-space and is inherited (decayed, not zeroed) across
+        // view changes, so walking the zoom inward in powers of 4 hands each
+        // stage a working prior from the previous one — bootstrapping views
+        // that a cold start at the target depth could never seed.
+        if (args.scale < 0.05) {
+            const int stages = (int)std::ceil(std::log(2.0 / args.scale) / std::log(4.0));
+            for (int s = stages - 1; s >= 1; --s) {
+                app.view().scale = args.scale * std::pow(4.0, (double)s);
+                for (int f = 0; f < 80; ++f) {
+                    renderer.run_compute_only(app);
+                    app.tick_frame_time();
+                }
+                std::printf("[headless] warmup stage scale=%.3e (guide u/g/v %.0f/%.0f/%.0f%%)\n",
+                            app.view().scale,
+                            100.0 * (1.0 - renderer.alpha_global() - renderer.alpha_view()),
+                            100.0 * renderer.alpha_global(),
+                            100.0 * renderer.alpha_view());
+                std::fflush(stdout);
+            }
+            app.view().scale = args.scale;
+        }
+
         for (int i = 0; i < args.frames; ++i) {
             // CUDA-only loop — skip PBO/GL/tone-map until the very end. At
             // 8K+ resolutions the per-frame display overhead is the same order
@@ -263,10 +331,17 @@ int main(int argc, char** argv) {
             // end roughly doubles effective orbits/sec on big targets.
             renderer.run_compute_only(app);
             app.tick_frame_time();
+            // Refresh display-side stats occasionally so the uint64 overflow
+            // guard stays live on marathon accumulations.
+            if ((i & 2047) == 2047) renderer.render_display_only(app);
             if ((i & 511) == 0) {
-                std::printf("[headless]   frame %d / %d  (%.0f orbits/s, %lluM total)\n",
+                std::printf("[headless]   frame %d / %d  (%.0f orbits/s, %lluM total, "
+                            "b=%.2e miner=%.0f%% batch=%lluK)\n",
                             i, args.frames, (double)renderer.orbits_per_sec(),
-                            (unsigned long long)(renderer.total_orbits() / 1'000'000));
+                            (unsigned long long)(renderer.total_orbits() / 1'000'000),
+                            (double)renderer.b_estimate(),
+                            100.0 * renderer.mh_share(),
+                            (unsigned long long)(renderer.orbits_this_frame() / 1024));
                 std::fflush(stdout);
             }
         }

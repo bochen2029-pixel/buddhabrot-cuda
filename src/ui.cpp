@@ -42,8 +42,8 @@ void Ui::begin_frame() {
     ImGui::NewFrame();
 }
 
-void Ui::draw_overlay(App& app, const Renderer& renderer) {
-    if (!visible_) return;
+void Ui::draw_overlay(App& app, Renderer& renderer) {
+    if (!visible_ || !app.view().show_overlay) return;
 
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_Always);
     ImGui::Begin("Buddhabrot", nullptr,
@@ -54,9 +54,13 @@ void Ui::draw_overlay(App& app, const Renderer& renderer) {
     ImGui::Text("compute  %5.2f ms", renderer.last_compute_ms());
     ImGui::Separator();
     ImGui::Text("centre  re=%.6f  im=%.6f", app.view().center_re, app.view().center_im);
-    ImGui::Text("scale   %.4e   (zoom = %.2fx)", app.view().scale, 1.5 / app.view().scale);
+    ImGui::Text("scale   %.4e   (zoom = %.2fx)", app.view().scale, 2.0 / app.view().scale);
+    if (renderer.ds_active()) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "df64");
+    }
     ImGui::Separator();
-    char buf[64];
+    char buf[96];
     auto fmt = [](uint64_t n) {
         if (n >= 1'000'000'000) return std::to_string(n / 1'000'000'000) + "B";
         if (n >= 1'000'000)     return std::to_string(n / 1'000'000)     + "M";
@@ -67,20 +71,43 @@ void Ui::draw_overlay(App& app, const Renderer& renderer) {
     ImGui::Text("%s", buf);
     std::snprintf(buf, sizeof(buf), "total       %s", fmt(renderer.total_orbits()).c_str());
     ImGui::Text("%s", buf);
+    std::snprintf(buf, sizeof(buf), "guide  u/g/v  %.0f/%.0f/%.0f%%   miner %.0f%%",
+                  100.0 * (1.0 - renderer.alpha_global() - renderer.alpha_view()),
+                  100.0 * renderer.alpha_global(), 100.0 * renderer.alpha_view(),
+                  100.0 * renderer.mh_share());
+    ImGui::Text("%s", buf);
     ImGui::Separator();
-    const char* palette_name = (app.view().palette == 0) ? "nebulabrot RGB"
-                              : (app.view().palette == 1) ? "gold-teal"
-                                                          : "warm";
-    ImGui::Text("%s   palette: %s", app.view().paused ? "[PAUSED]" : " running",
-                          palette_name);
+    ImGui::Text("%s", app.view().paused ? "[PAUSED]" : " running");
     ImGui::Separator();
     ImGui::PushItemWidth(140);
+
+    // Adaptive contrast (per-channel histogram equalisation, Ward-style clip).
+    bool eq_auto = renderer.eq_auto();
+    if (ImGui::Checkbox("auto contrast", &eq_auto)) renderer.set_eq_auto(eq_auto);
+    if (eq_auto) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(eq %.0f%%)", 100.0f * renderer.current_eq_strength());
+    } else {
+        float eqs = renderer.eq_strength();
+        if (ImGui::SliderFloat("equalise", &eqs, 0.0f, 1.0f, "%.2f"))
+            renderer.set_eq_strength(eqs);
+    }
+    float clip = renderer.eq_clip();
+    if (ImGui::SliderFloat("contrast", &clip, 1.0f, 16.0f, "%.1f",
+                           ImGuiSliderFlags_Logarithmic))
+        renderer.set_eq_clip(clip);
+
+    bool guided = renderer.guide_enabled();
+    if (ImGui::Checkbox("guided sampling", &guided)) renderer.set_guide_enabled(guided);
+    bool denoise = renderer.denoise_enabled();
+    if (ImGui::Checkbox("AI denoise", &denoise)) renderer.set_denoise_enabled(denoise);
+
     ImGui::SliderFloat("exposure", &app.view().exposure, 0.05f, 5.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
-    ImGui::SliderFloat("gamma",    &app.view().gamma,    0.30f, 2.5f, "%.2f");
+    ImGui::SliderFloat("gamma",    &app.view().gamma,    0.30f, 6.0f, "%.2f");
     ImGui::PopItemWidth();
     ImGui::Separator();
     ImGui::TextDisabled("wheel  zoom    drag pan    R reset    P pause");
-    ImGui::TextDisabled("space  cycle palette   F overlay   Esc quit");
+    ImGui::TextDisabled("F overlay   Esc quit");
     ImGui::End();
 }
 
