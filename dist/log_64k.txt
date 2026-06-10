@@ -1,0 +1,7 @@
+[optix 2 DENOISER] input resolution too large, tensor size 4102029312 (max 4294967295)
+input resolution too large, tensor size 150470656 (max 4294967295)
+[denoiser] optixDenoiserComputeMemoryResources failed (OptixResult 7001)
+[renderer] denoiser unavailable: optixDenoiserComputeMemoryResources failed (OptixResult 7001)
+[headless] dist\buddha_64k_whole_nebular.png
+[headless] 15360×8640, 6000 frames, palette=0, centre=(-0.750000, 0.000000), scale=1.3000e+00
+[headless]   frame 0 / 6000  (705461932 orbits/s, 1M total, b=0.00e+00 miner=0% batch=2048K)

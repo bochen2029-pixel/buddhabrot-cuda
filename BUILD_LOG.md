@@ -177,3 +177,51 @@ contrast, equalise/contrast sliders, guided sampling + AI denoise toggles,
 guide/miner shares, df64 badge; F-key overlay toggle actually wired.
 
 ---
+
+## [2026-06-10 gigarender] proposal v2 + P0 audit tooling + measured verdict
+
+Cross-instance design round for Bo's gigapixel ladder ("64K" = 15360x8640 =
+132.7 MP; naming denominated in MP to avoid the 65,536-px collision with the
+16K pipeline's history). GIGARENDER_PROPOSAL.md v1 written; reviewed by the
+buddhabrot-main instance (GIGARENDER_REVIEW.md); v2 amendments adopted in
+full: L2 rewritten in effective-sample form (Kish N_eff, conservative bound
+N_eff >= lambda*count), new laws L12 (frozen global mixture per pass — their
+tonal islands happened WITH exact weights; per-tile mixtures are a
+second-moment seam), L13 (equal tile budgets, steer only in c-space), L14
+(lambda = seam-safety constant bounding severed-trace contrast at 1/(lambda*C));
+seamlessness claim weakened honestly (single-pixel marginals identical;
+cross-tile covariance differs by a bounded sub-visibility amount; miner
+regime excluded pending its own bound); deficit guiding redesigned as frozen
+between-pass iteration; glossary corrected (their post-05-09 kernel has exact
+weights too).
+
+Implemented (commit this entry): sum(w^2) accumulation in pixel slot 3
+(kW2Scale 2^20, exact per-pixel N_eff; raw mode only), .bb64 raw dump with
+256-byte provenance header (scales, lambda, u64 seed, mixture-hash field,
+halve_exponent guard), --raw-out/--grid/--tile/--guide-low/--lambda/--seed,
+raw mode forces miner off + refuses the overflow halver, splitmix64 batch
+seeding, guide lambda floor + guide-low policy, tools/audit_crop.py
+(discriminator with N_eff) and tools/merge_bb64.py (additive merge).
+
+P0 measured verdict (768^2 crops at 64K pitch, equal 63 s wall):
+- UNIFORM: 82.2B proposals, 1.29B orbits/s; N_eff exact (w==1) median
+  R 7426 / G 4660 / B 1413 — ALL channels clear the (25%, 3-sigma) target of
+  144 with 10-50x margin at both validation sites.
+- GUIDED: 4.3B proposals, 49M orbits/s; R 1141 but G ~76 / B ~23 — STARVED.
+  Boundary-guided orbits are long orbits; long orbits barely feed the nested
+  short budgets. Guiding HURTS whole-figure pitch; it remains the deep-zoom
+  tool it was built as.
+Consequence: whole-figure rungs go uniform-only — no mixture to freeze, w==1
+(lambda effectively 1, best severed-trace bound), exact N_eff everywhere,
+and the full "64K" negative is a ~5-10 minute GPU job. Tiles at that rung are
+a VRAM workaround only (each tile re-runs the proposal stream); one-shot
+preferred where the histogram fits.
+
+Operational: two background marathon attempts died silently mid-run — the
+launch pipeline filtered stderr through Select-String, swallowing any CUDA
+errors (lesson: full logs to file, always); GPU is contended by the live
+interactive app and the sibling instance's jobs. Relaunched with unfiltered
+logging: 64K whole-figure one-shot (raw + nebular PNG), then the 8K head-view
+marathon, chained.
+
+---

@@ -10,7 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <random>
+#include <vector>
 
 #include "app.h"
 #include "buddhabrot.cuh"
@@ -112,8 +112,6 @@ GLuint make_rgba8_tex(int w, int h) {
     glBindTexture(GL_TEXTURE_2D, 0);
     return tex;
 }
-
-std::mt19937 g_rng{ 42 };
 
 }  // namespace
 
@@ -349,7 +347,15 @@ buddhabrot::SampleParams Renderer::make_sample_params(const App& app, double zoo
         sp.budget_b = (int)(10.0 * m);
     }
     sp.total_samples = (long long)orbits_this_frame_;
-    sp.rng_seed = g_rng();
+    // splitmix64 over a persistent state: u64-grade decorrelation across the
+    // fleet x launch x thread space (review R6); kernels fold in tid.
+    {
+        uint64_t z = (seed_state_ += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        sp.rng_seed = (uint32_t)((z ^ (z >> 31)) >> 16);
+    }
+    sp.track_w2 = raw_mode_;
     // Precision ladder: float32 orbits start mis-binning around 1e3..1e4 zoom
     // (z is O(1), pixels are ~1e-7 of it). df64 carries ~2^-47, good to ~1e11.
     sp.use_ds = v.scale < 1e-3;
@@ -406,10 +412,19 @@ void Renderer::pump_mh_stats(double zoom) {
                                 stream_compute_);
             }
             // Overflow guard: rank-based EQ display is invariant under a
-            // global halving, so this is visually a no-op.
+            // global halving, so this is visually a no-op — EXCEPT in raw
+            // tile mode, where a silent rescale would desynchronise this
+            // tile's fixed-point scale from the fleet's (L9). There we refuse
+            // loudly instead; budgets are planned to keep ~2^30 of headroom.
             float mx = std::max(h_eq_stats_[0], std::max(h_eq_stats_[1], h_eq_stats_[2]));
             if (mx > 4.0e18f) {
-                buddhabrot::halve_hist(d_hist_, hist_w_, hist_h_, stream_compute_);
+                if (raw_mode_) {
+                    std::fprintf(stderr,
+                        "[renderer] FATAL: histogram nearing uint64 ceiling in raw "
+                        "mode; halving is forbidden (L9). Reduce per-tile budget.\n");
+                } else {
+                    buddhabrot::halve_hist(d_hist_, hist_w_, hist_h_, stream_compute_);
+                }
             }
             mh_stats_pending_ = false;
             mh_stats_cooldown_ = 15;
@@ -493,8 +508,11 @@ void Renderer::pump_batches(App& app, double zoom, bool synchronous) {
         if (guide_ready_) guide_.update(stream_compute_, zoom);
         pump_mh_stats(zoom);
         buddhabrot::SampleParams sp = make_sample_params(app, zoom);
+        // Raw tile mode forces the miner off: chain deposition is correlated
+        // and heavy-tailed, which breaks the Finding-B severed-trace bound
+        // (GIGARENDER_PROPOSAL §4.2 v2). Tiled murals need their own treatment.
         const bool mh_ready = b_estimate_ > 0.0f && zoom > 50.0
-                           && guide_ready_ && guide_.enabled();
+                           && guide_ready_ && guide_.enabled() && !raw_mode_;
         const double f = mh_ready
             ? std::clamp(0.2 + (zoom - 50.0) * (0.55 / 250.0), 0.2, 0.75)
             : 0.0;
@@ -520,10 +538,14 @@ void Renderer::pump_batches(App& app, double zoom, bool synchronous) {
     };
 
     if (synchronous) {
+        // Headless has no frame deadline — use fat batches so the per-batch
+        // sync/launch overhead amortises. Matters most at guided zoom levels
+        // where batches otherwise pin at the minimum size (long orbits) and
+        // overhead approached half the wall time.
         Batch& b = batches_[0];
         launch_work(b);
         cudaStreamSynchronize(stream_compute_);
-        account(b, 12.0);
+        account(b, 40.0);
         batch_head_ = batch_tail_ = 0;
         return;
     }
@@ -715,4 +737,101 @@ void Renderer::render_display_only(App& app) {
     cudaStreamSynchronize(stream_display_);
     upload_and_draw(app, /*composite_to_screen=*/false);
     glFinish();
+}
+
+// Raw tile dump: 256-byte header (GIGARENDER_PROPOSAL §7.1 v2) + the uint64
+// histogram streamed device->host in chunks. The permanent negative.
+bool Renderer::dump_raw(const App& app, const char* path, const RawTileInfo& info) {
+    cudaDeviceSynchronize();
+    const ViewState& v = app.view();
+    const double zoom = 2.0 / std::max(1e-30, v.scale);
+
+    unsigned char header[256];
+    std::memset(header, 0, sizeof(header));
+    auto put = [&](size_t off, const void* p, size_t n) {
+        std::memcpy(header + off, p, n);
+    };
+    auto put_u32 = [&](size_t off, uint32_t x) { put(off, &x, 4); };
+    auto put_u64 = [&](size_t off, uint64_t x) { put(off, &x, 8); };
+    auto put_f64 = [&](size_t off, double x)   { put(off, &x, 8); };
+
+    put(0, "BBROT64\0", 8);
+    put_u32(8, 1u);                       // version
+    put_u32(12, 256u);                    // header_bytes
+    put_u32(16, (uint32_t)hist_w_);
+    put_u32(20, (uint32_t)hist_h_);
+    put_u32(24, (uint32_t)info.tile_col);
+    put_u32(28, (uint32_t)info.tile_row);
+    put_u32(32, (uint32_t)info.grid_cols);
+    put_u32(36, (uint32_t)info.grid_rows);
+    put_u32(40, (uint32_t)(info.full_w > 0 ? info.full_w : hist_w_));
+    put_u32(44, (uint32_t)(info.full_h > 0 ? info.full_h : hist_h_));
+    put_f64(48, v.center_re);
+    put_f64(56, v.center_im);
+    put_f64(64, v.scale);
+    put_f64(72, info.full_cx);
+    put_f64(80, info.full_cy);
+    put_f64(88, info.full_scale);
+    put_u64(96, total_orbits_);
+    put_u64(104, (uint64_t)buddhabrot::kHistScale);
+    put_u64(112, (uint64_t)buddhabrot::kW2Scale);
+    put_u64(120, info.seed64);
+    put_u32(128, 0u);                     // halve_exponent: MUST be 0 (L9)
+    {
+        float lam = guide_.min_uniform();
+        put(132, &lam, 4);
+    }
+    // offset 136..167: mixture snapshot sha256 — zero until the freeze
+    // machinery ships (P1); a zero hash means "adaptive mixture, single
+    // process, not fleet-safe" and the merge tool warns on it.
+    {
+        const double m = std::clamp(std::sqrt(zoom / 100.0), 1.0, 32.0);
+        put_u32(168, (uint32_t)(1000.0 * m));
+        put_u32(172, (uint32_t)(100.0 * m));
+        put_u32(176, (uint32_t)(10.0 * m));
+    }
+    {
+        uint32_t flags = 0;
+        if (guide_ready_ && guide_.enabled()) flags |= 1u;   // bit0 guided
+        // bit1 miner: forced off in raw mode; bit2 deficit: not yet shipped
+        put_u32(180, flags);
+    }
+
+    FILE* f = std::fopen(path, "wb");
+    if (!f) {
+        std::fprintf(stderr, "[raw] cannot open %s\n", path);
+        return false;
+    }
+    if (std::fwrite(header, 1, 256, f) != 256) { std::fclose(f); return false; }
+
+    const size_t total_u64 = (size_t)hist_w_ * hist_h_ * 4;
+    const size_t chunk_u64 = (size_t)8 * 1024 * 1024;        // 64 MB chunks
+    std::vector<unsigned long long> buf(std::min(chunk_u64, total_u64));
+    size_t done = 0;
+    bool ok = true;
+    while (done < total_u64) {
+        size_t n = std::min(chunk_u64, total_u64 - done);
+        cudaError_t e = cudaMemcpy(buf.data(), d_hist_ + done,
+                                   n * sizeof(unsigned long long),
+                                   cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "[raw] D2H failed: %s\n", cudaGetErrorString(e));
+            ok = false;
+            break;
+        }
+        if (std::fwrite(buf.data(), sizeof(unsigned long long), n, f) != n) {
+            std::fprintf(stderr, "[raw] short write to %s\n", path);
+            ok = false;
+            break;
+        }
+        done += n;
+    }
+    std::fclose(f);
+    if (ok) {
+        std::fprintf(stderr, "[raw] wrote %s (%dx%d, %.2f GB, %llu proposals)\n",
+                     path, hist_w_, hist_h_,
+                     (double)(total_u64 * 8 + 256) / 1e9,
+                     (unsigned long long)total_orbits_);
+    }
+    return ok;
 }

@@ -38,6 +38,13 @@ constexpr double   kSampleRadius = 2.5;                  // uniform component: d
 // globally if the max ever nears 2^62 (rank-based EQ display is invariant
 // under global halving, so this is visually a no-op).
 constexpr uint64_t kHistScale  = 1ull << 30;
+
+// Slot 3 of each pixel optionally accumulates sum(w^2) in DESCALED^2 units at
+// this fixed-point scale (GIGARENDER_PROPOSAL §7.1 / review R5): exact per-
+// pixel effective sample size N_eff = (sum w)^2 / sum w^2 for the audit, and
+// a measured sigma for grading floors. Single deposit max ~ (1/lambda)^2 *
+// kW2Scale ~ 2^23.5 at lambda=0.3 — ample u64 headroom.
+constexpr uint64_t kW2Scale    = 1ull << 20;
 constexpr int      kEqBins     = 512;                    // log2-domain EQ bins (8 per octave)
 
 // Refinement layer: the hottest view-map cells each get a kSubGrid^2 sub-map,
@@ -109,6 +116,10 @@ struct SampleParams {
     // to launch_sample and launch_mh.
     float mis_share = 0.0f;
     float inv_b     = 0.0f;
+
+    // Accumulate sum(w^2) into pixel slot 3 (kW2Scale units). Off by default;
+    // raw-tile mode turns it on for exact N_eff audits.
+    bool track_w2 = false;
 
     cudaStream_t stream = nullptr;
 };

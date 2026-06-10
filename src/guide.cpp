@@ -339,18 +339,33 @@ void GuideMaps::update(cudaStream_t stream, double zoom) {
     }
 
     // Mixture schedule. Below ~1.5x zoom, uniform sampling already hits the
-    // viewport constantly — keep the reference path pure. Above it, lean on
-    // the maps as they become available, always keeping a uniform floor for
-    // ergodicity (the "defensive" part of the mixture).
-    if (!enabled_ || zoom <= 1.5) {
+    // viewport constantly — keep the reference path pure unless guide_low_
+    // explicitly opts in (whole-figure dim-class boosting; the image stays
+    // unbiased, only variance allocation changes). Above it, lean on the maps
+    // as they become available, always keeping the uniform floor lambda for
+    // ergodicity and the single-orbit deposit bound (L14).
+    if (!enabled_ || (zoom <= 1.5 && !guide_low_)) {
         alpha_u_ = 1.0f; alpha_g_ = 0.0f; alpha_v_ = 0.0f;
         return;
     }
+    const bool low = zoom <= 1.5;
     const float warm = (float)std::clamp(view_mass_ / 2000.0, 0.0, 1.0);
-    float av = have_view_ ? 0.65f * warm : 0.0f;
-    float ag = have_global_ ? std::min(0.85f - av, 0.80f) : 0.0f;
+    // At whole-figure zoom the view map carries no signal (every orbit hits
+    // the viewport) — guide_low_ leans on the boundary map only.
+    float av = (!low && have_view_) ? 0.65f * warm : 0.0f;
+    float ag = have_global_ ? std::min((low ? 0.70f : 0.85f) - av, 0.80f) : 0.0f;
     if (ag < 0.0f) ag = 0.0f;
     float au = 1.0f - av - ag;
+    if (au < min_uniform_) {
+        // Enforce lambda: scale the map components down proportionally.
+        float deficit = min_uniform_ - au;
+        float total = av + ag;
+        if (total > 0.0f) {
+            av -= deficit * (av / total);
+            ag -= deficit * (ag / total);
+        }
+        au = min_uniform_;
+    }
     alpha_u_ = au; alpha_g_ = ag; alpha_v_ = av;
 }
 

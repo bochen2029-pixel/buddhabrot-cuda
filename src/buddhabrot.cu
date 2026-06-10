@@ -221,11 +221,19 @@ __device__ __forceinline__ int orbit_escape(double c_re, double c_im, int max_it
 // of steps that landed NEAR the viewport (a 4x-span window) — the guide maps
 // learn from close approaches too, which converges them far faster at deep
 // zoom where exact crossings are rare. Deposits remain strictly in-bounds.
+// Optional sum(w^2) deposit value for slot 3 (kW2Scale fixed point, descaled^2
+// units). Zero when tracking is off — the deposit branch skips the atomic.
+__device__ __forceinline__ unsigned long long w2_of(float wf, bool track) {
+    if (!track) return 0ull;
+    float d = wf * (1.0f / (float)kHistScale);
+    return (unsigned long long)(d * d * (float)buddhabrot::kW2Scale + 0.5f);
+}
+
 template <bool USE_DS>
 __device__ __forceinline__ int orbit_replay_deposit(
     double c_re, double c_im, int iterations,
     int budget_r, int budget_g, int budget_b,
-    unsigned long long w,
+    unsigned long long w, unsigned long long w2,
     unsigned long long* hist, const ProjParams& v,
     int* strict_out
 ) {
@@ -250,6 +258,7 @@ __device__ __forceinline__ int orbit_replay_deposit(
                         if (i <= budget_r) atomicAdd(&hist[idx + 0], w);
                         if (i <= budget_g) atomicAdd(&hist[idx + 1], w);
                         if (i <= budget_b) atomicAdd(&hist[idx + 2], w);
+                        if (w2) atomicAdd(&hist[idx + 3], w2);
                     }
                 }
             }
@@ -273,6 +282,7 @@ __device__ __forceinline__ int orbit_replay_deposit(
                         if (i <= budget_r) atomicAdd(&hist[idx + 0], w);
                         if (i <= budget_g) atomicAdd(&hist[idx + 1], w);
                         if (i <= budget_b) atomicAdd(&hist[idx + 2], w);
+                        if (w2) atomicAdd(&hist[idx + 3], w2);
                     }
                 }
             }
@@ -321,6 +331,8 @@ struct SampleDev {
     // collapses to the miner's scale instead of kHistScale/alpha_uniform.
     float mis_share = 0.0f;        // f
     float inv_b     = 0.0f;        // 1/b
+
+    bool  track_w2  = false;       // accumulate sum(w^2) into pixel slot 3
 };
 
 __device__ __forceinline__ int sub_of(float cre, float cim);
@@ -483,23 +495,23 @@ __global__ void __launch_bounds__(256) k_sample(SampleDev p) {
             // weight (which depends on the strict count). Non-crossing orbits
             // pay one replay either way; crossers pay one extra — rare here.
             hits = orbit_replay_deposit<USE_DS>(
-                cre, cim, it, p.budget_r, p.budget_g, p.budget_b, 0ull,
+                cre, cim, it, p.budget_r, p.budget_g, p.budget_b, 0ull, 0ull,
                 p.hist, p.view, &strict);
             if (strict > 0) {
                 float wf2 = mis_weight(p, p_mix, strict);
-                unsigned long long w2 = (unsigned long long)wf2;
-                if (u01(state) < wf2 - (float)w2) w2 += 1;
-                if (w2 > 0) {
+                unsigned long long wmis = (unsigned long long)wf2;
+                if (u01(state) < wf2 - (float)wmis) wmis += 1;
+                if (wmis > 0) {
                     int dummy = 0;
                     orbit_replay_deposit<USE_DS>(
-                        cre, cim, it, p.budget_r, p.budget_g, p.budget_b, w2,
-                        p.hist, p.view, &dummy);
+                        cre, cim, it, p.budget_r, p.budget_g, p.budget_b, wmis,
+                        w2_of(wf2, p.track_w2), p.hist, p.view, &dummy);
                 }
             }
         } else {
             hits = orbit_replay_deposit<USE_DS>(
                 cre, cim, it, p.budget_r, p.budget_g, p.budget_b, w,
-                p.hist, p.view, &strict);
+                w2_of(wf, p.track_w2), p.hist, p.view, &strict);
         }
 
         // Crossing support: feed the b estimate and the miner's seed ring.
@@ -602,7 +614,7 @@ __global__ void __launch_bounds__(256) k_mh(MhDev p) {
         int strict = 0;
         orbit_replay_deposit<USE_DS>(pcx, pcy, it,
                                      p.base.budget_r, p.base.budget_g, p.base.budget_b,
-                                     0ull, p.base.hist, p.base.view, &strict);
+                                     0ull, 0ull, p.base.hist, p.base.view, &strict);
         if (strict <= 0) continue;
 
         int cell, slot, sub;
@@ -614,7 +626,8 @@ __global__ void __launch_bounds__(256) k_mh(MhDev p) {
             int dummy = 0;
             orbit_replay_deposit<USE_DS>(pcx, pcy, it,
                                          p.base.budget_r, p.base.budget_g, p.base.budget_b,
-                                         w, p.base.hist, p.base.view, &dummy);
+                                         w, w2_of(wf, p.base.track_w2),
+                                         p.base.hist, p.base.view, &dummy);
         }
 
         // Mined crossings are the strongest guide signal — feed the maps.
@@ -982,6 +995,7 @@ SampleDev make_sample_dev(const buddhabrot::SampleParams& p) {
     d.mh_stats      = p.d_mh_stats;
     d.mis_share     = p.mis_share;
     d.inv_b         = p.inv_b;
+    d.track_w2      = p.track_w2;
     return d;
 }
 }  // namespace

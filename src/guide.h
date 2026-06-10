@@ -42,6 +42,14 @@ public:
     bool enabled() const { return enabled_; }
     void set_enabled(bool v) { enabled_ = v; }
 
+    // Allow map guidance below the 1.5x zoom gate (whole-figure renders).
+    void set_guide_low(bool v) { guide_low_ = v; }
+    // Seam-safety uniform floor lambda (GIGARENDER_PROPOSAL L14): bounds every
+    // single-orbit deposit at 1/lambda uniform-equivalent counts. Raw tile
+    // mode pins this >= 0.3 independent of the interactive schedule.
+    void  set_min_uniform(float v) { min_uniform_ = v; }
+    float min_uniform() const { return min_uniform_; }
+
     // Mixture parameters for SampleParams. alpha_* reflect table availability.
     float alpha_uniform() const { return alpha_u_; }
     float alpha_global()  const { return alpha_g_; }
@@ -72,6 +80,8 @@ private:
     void build_tables();   // runs on worker thread, pinned buffers only
 
     bool  enabled_ = true;
+    bool  guide_low_ = false;
+    float min_uniform_ = 0.05f;
 
     // Device buffers.
     unsigned int* d_imap_global_ = nullptr;

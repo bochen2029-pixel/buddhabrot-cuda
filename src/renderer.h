@@ -24,6 +24,14 @@
 
 class App;
 
+// Provenance for raw tile dumps (GIGARENDER_PROPOSAL §7.1 v2).
+struct RawTileInfo {
+    int tile_col = 0, tile_row = 0, grid_cols = 1, grid_rows = 1;
+    int full_w = 0, full_h = 0;
+    double full_cx = 0.0, full_cy = 0.0, full_scale = 2.0;
+    uint64_t seed64 = 42;
+};
+
 class Renderer {
 public:
     bool init(int fb_w, int fb_h);
@@ -62,6 +70,15 @@ public:
     void  set_eq_clip(float v) { eq_clip_ = v; }
     bool  use_perturbation() const { return use_perturbation_; }
     void  set_use_perturbation(bool v) { use_perturbation_ = v; }
+
+    // Raw tile mode (GIGARENDER_PROPOSAL): track sum(w^2), pin the lambda
+    // floor, force the miner off, refuse the overflow halver (L9/L14).
+    void  set_raw_mode(bool v) { raw_mode_ = v; }
+    bool  raw_mode() const { return raw_mode_; }
+    void  set_guide_low(bool v) { guide_.set_guide_low(v); }
+    void  set_min_uniform(float v) { guide_.set_min_uniform(v); }
+    void  set_seed64(uint64_t s) { seed_state_ = s ^ 0x9E3779B97F4A7C15ull; }
+    bool  dump_raw(const App& app, const char* path, const RawTileInfo& info);
 
     // Headless off-screen output target.
     bool create_output_fbo(int w, int h);
@@ -137,6 +154,10 @@ private:
     float eq_strength_ = 1.0f;        // manual value when !eq_auto_
     float eq_clip_     = 4.0f;
     bool  use_perturbation_ = false;  // parked: see BUILD_LOG 2026-06-10
+    bool  raw_mode_ = false;
+    // RNG stream state (splitmix64); mutable because batch-seed draws happen
+    // inside const param-building.
+    mutable uint64_t seed_state_ = 0x9E3779B97F4A7C15ull ^ 42ull;
 
     // Frame state.
     bool   eq_reset_pending_ = true;

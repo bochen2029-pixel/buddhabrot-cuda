@@ -46,6 +46,15 @@ struct CliArgs {
     bool   no_guide = false;
     int    bench   = 0;            // interactive: auto-quit after N frames, print fps
     std::string output;
+    // Raw tile farm (GIGARENDER_PROPOSAL): dump the uint64 negative; optional
+    // grid/tile sub-viewport; guide-low + lambda floor; u64 seed.
+    std::string raw_out;
+    int    grid_cols = 1, grid_rows = 1;
+    int    tile_col = 0, tile_row = 0;
+    bool   tile_set = false;
+    bool   guide_low = false;
+    double lambda = -1.0;          // <0 = default (0.05 interactive, 0.30 raw)
+    unsigned long long seed = 42ull;
     bool   help = false;
 };
 
@@ -126,6 +135,27 @@ CliArgs parse_args(int argc, char** argv) {
         else if (arg == "--clip") a.clip = (float)std::atof(next(i));
         else if (arg == "--no-guide") a.no_guide = true;
         else if (arg == "--bench") a.bench = std::atoi(next(i));
+        else if (arg == "--raw-out") {
+            a.raw_out = next(i);
+            a.show_window = false;
+            if (a.frames == 0) a.frames = 5000;
+        }
+        else if (arg == "--grid") {
+            const char* s = next(i);
+            const char* x = std::strchr(s, 'x');
+            if (x) { a.grid_cols = std::atoi(std::string(s, x).c_str());
+                     a.grid_rows = std::atoi(x + 1); }
+        }
+        else if (arg == "--tile") {
+            const char* s = next(i);
+            const char* c = std::strchr(s, ',');
+            if (c) { a.tile_col = std::atoi(std::string(s, c).c_str());
+                     a.tile_row = std::atoi(c + 1);
+                     a.tile_set = true; }
+        }
+        else if (arg == "--guide-low") a.guide_low = true;
+        else if (arg == "--lambda") a.lambda = std::atof(next(i));
+        else if (arg == "--seed") a.seed = std::strtoull(next(i), nullptr, 10);
         else if (arg == "--palette") {
             std::string p = next(i);
             if (p == "nebulabrot" || p == "rgb" || p == "0") a.palette = 0;
@@ -150,6 +180,41 @@ bool save_png(const char* path, int w, int h, const std::vector<uint8_t>& rgb_to
 int main(int argc, char** argv) {
     CliArgs args = parse_args(argc, argv);
     if (args.help) { print_usage(); return 0; }
+
+    // Grid/tile sub-viewport: --width/--height/--center/--scale describe the
+    // FULL composite; derive this tile's view. With the pi/2 rotation, rows
+    // advance along -re (screen-down) and columns along +im (screen-right).
+    const RawTileInfo full_info = [&] {
+        RawTileInfo fi;
+        fi.tile_col = args.tile_col; fi.tile_row = args.tile_row;
+        fi.grid_cols = args.grid_cols; fi.grid_rows = args.grid_rows;
+        fi.full_w = args.width; fi.full_h = args.height;
+        fi.full_cx = args.cx; fi.full_cy = args.cy; fi.full_scale = args.scale;
+        fi.seed64 = args.seed;
+        return fi;
+    }();
+    if (args.grid_cols > 1 || args.grid_rows > 1) {
+        const int C = args.grid_cols, R = args.grid_rows;
+        if (args.width % C || args.height % R) {
+            std::fprintf(stderr, "--grid %dx%d must divide --width/--height evenly\n", C, R);
+            return 7;
+        }
+        if (args.tile_col < 0 || args.tile_col >= C ||
+            args.tile_row < 0 || args.tile_row >= R || !args.tile_set) {
+            std::fprintf(stderr, "--tile c,r required with 0<=c<%d, 0<=r<%d\n", C, R);
+            return 7;
+        }
+        const double aspect_full = (double)args.width / (double)args.height;
+        const double s = args.scale;
+        args.cx = args.cx - (((double)args.tile_row + 0.5) / R - 0.5) * 2.0 * s;
+        args.cy = args.cy + (((double)args.tile_col + 0.5) / C - 0.5) * 2.0 * s * aspect_full;
+        args.scale = s / R;
+        args.width /= C;
+        args.height /= R;
+        std::printf("[tile] %d,%d of %dx%d -> %dx%d centre=(%.12f, %.12f) scale=%.6e\n",
+                    args.tile_col, args.tile_row, C, R, args.width, args.height,
+                    args.cx, args.cy, args.scale);
+    }
 
     glfwSetErrorCallback(glfw_error_cb);
     if (!glfwInit()) {
@@ -222,6 +287,12 @@ int main(int argc, char** argv) {
     }
     renderer.set_eq_clip(args.clip);
     if (args.no_guide) renderer.set_guide_enabled(false);
+    renderer.set_seed64(args.seed);
+    if (!args.raw_out.empty()) renderer.set_raw_mode(true);
+    if (args.guide_low) renderer.set_guide_low(true);
+    // Lambda floor: raw tile mode pins the seam-safety value (L14).
+    renderer.set_min_uniform(args.lambda >= 0.0 ? (float)args.lambda
+                             : (!args.raw_out.empty() ? 0.30f : 0.05f));
     // Force the App to think the framebuffer is the requested size in headless
     // mode (so all view-math uses the right aspect even though the GL window is tiny).
     if (!args.show_window) {
@@ -344,6 +415,16 @@ int main(int argc, char** argv) {
                             (unsigned long long)(renderer.orbits_this_frame() / 1024));
                 std::fflush(stdout);
             }
+        }
+
+        if (!args.raw_out.empty()) {
+            renderer.dump_raw(app, args.raw_out.c_str(), full_info);
+        }
+        if (args.output.empty()) {
+            renderer.shutdown();
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return 0;
         }
 
         // Now do the single display-pass: copy hist → PBO → texture → tone-mapped FBO.
