@@ -225,3 +225,45 @@ logging: 64K whole-figure one-shot (raw + nebular PNG), then the 8K head-view
 marathon, chained.
 
 ---
+
+## [2026-06-17 13:00 efficiency-overhaul] rendering efficiency pass
+
+Operator asked to make rendering less noisy/slow; two independent read-only
+analyses produced a phased plan. Executed on branch `efficiency-overhaul`
+(4 commits). Full audit trail in `EFFICIENCY_EVENTLOG.md`.
+
+Shipped (verified):
+- **Phase 1a — OptiX denoiser tiling for >=8K.** optixDenoiserComputeMemoryResources
+  was called with full image dims, overflowing OptiX's 2^32-element internal
+  tensor at >=33 MP (8K) and silently disabling the denoiser on EVERY large
+  render (both deep logs opened with the error; --denoise defaults ON for
+  headless). Now sizes state+scratch for a 2048^2 tile and invokes via
+  optixUtilDenoiserInvokeTiled. 8K denoise works end-to-end.
+- **Phase 1b — bilateral fallback.** Edge-aware separable bilateral filter
+  (5-tap H+V) engages iff the operator asked for denoise and OptiX didn't run.
+  Defense-in-depth.
+- **Phase 5 — diversity-preserving crossing ring.** The miner's seed ring was
+  monotone-write (recent crossings overwrote old, miner re-walked one cluster).
+  Cell-stratified into 64 strata of 64. Coverage A/B at 2000x (miner 75%,
+  same seed, 600 frames): 91.09% -> 95.96% nonzero pixels.
+- **Phase 6 — quick wins.** Fused tonemap->rgba8 (one fewer launch when
+  denoise off); display-chain half-rate during interaction bursts + skip when
+  paused; Brent periodicity radius loosened 1e-22 -> 1e-18.
+
+Negative results (measured, reverted, documented):
+- Phase 2 single-pass deferred deposit: the per-step projection cost in the
+  record pass ~= the z²+c iteration saved by eliminating the replay. +9% at
+  3.7x, +2% at 500x — not the predicted 2-3x. Reverted.
+- Phase 3c L2 persisting window: fixed image-center pin wrong for a moving
+  viewport; net-negative at off-center views. Reverted.
+
+Deferred (probes showed iteration cost dominates atomic cost at these regimes):
+- Phase 3a warp-aggregated atomics, Phase 3b split u64->u32, Phase 4 temporal
+  OptiX denoising (marginal over the histogram-space flywheel).
+
+Correctness preserved throughout: uniform N_eff audit gives R N_eff(exact) ==
+descaled count exactly (w≡kHistScale), the v4 unbiased-weighting contract
+intact. Bench (RTX 4070 Ti SUPER, 1080p): zoom1 1142 M orbits/s (was 1126),
+500x 3 M (was 2 M), 8K denoise restored.
+
+---

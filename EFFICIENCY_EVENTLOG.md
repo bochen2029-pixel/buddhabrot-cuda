@@ -289,3 +289,42 @@ No regressions. Uniform N_eff audit: R N_eff(exact) == descaled count exactly
 (27884/36637/45275), w≡kHistScale preserved across all phases.
 
 ---
+
+## [2026-06-17 13:00] FINAL — overhaul complete, verified
+
+### Clean rebuild from scratch: 42/42, exit 0.
+### N_eff correctness gate: R N_eff(exact) == descaled count exactly — w≡kHistScale preserved.
+### 8K denoise end-to-end: works (was BROKEN pre-Phase 1 — tensor overflow).
+
+### Summary of what shipped (4 commits on branch efficiency-overhaul):
+
+| Phase | Status | Outcome |
+|-------|--------|---------|
+| 1a OptiX tiling | DONE | Denoiser restored at >=8K (was silently off on every large render) |
+| 1b Bilateral fallback | DONE | Defense-in-depth: no future render silently raw |
+| 2 Single-pass deposit | NEGATIVE | Reverted — projection-per-step cost ~= saved iteration |
+| 3a Warp-agg atomics | DEFERRED | Iteration dominates atomic (measured) |
+| 3b Split u64->u32 | DEFERRED | Same reasoning — high effort, uncertain reward |
+| 3c L2 persisting window | NEGATIVE | Reverted — fixed window wrong for moving viewport |
+| 4 Temporal denoise | DEFERRED | Marginal over the histogram-space flywheel |
+| 5 Diversity ring | DONE | +4.87pp deep-zoom coverage (91.09% -> 95.96%) |
+| 6a Fused tonemap | DONE | +1.4% zoom1 throughput, one fewer launch |
+| 6b Display throttle | DONE | Compute prioritized during interaction |
+| 6c Brent loosen | DONE | +50% at 500x (interior-orbit cost halved) |
+| 6d Autotune blocks | SKIPPED | Already well-tuned for 4070 Ti SUPER |
+
+### Honest accounting
+Two proposed-throughput levers (Phase 2 single-pass deposit, Phase 3c L2
+window) were negative results, caught by A/B measurement before shipping.
+Two (Phase 3a/3b atomics) were deferred after probes showed iteration cost
+dominates. The confirmed wins are on the NOISE side (Phase 1 denoiser
+restored — the biggest single fix, since the denoiser had been dark on every
+>=8K render) and the deep-zoom COVERAGE side (Phase 5 diversity ring). Phase 6
+quick wins gave small throughput gains with no risk.
+
+The headline finding: the "slow and noisy" complaint was substantially the
+denoiser being silently broken at >=8K (Phase 1a) plus the deep-zoom
+discovery-rate ceiling (Phase 5), NOT the iteration-count or atomic-width
+costs the two analyses led with.
+
+---
