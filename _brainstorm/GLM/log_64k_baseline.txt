@@ -1,0 +1,20 @@
+[optix 2 DENOISER] input resolution too large, tensor size 4102029312 (max 4294967295)
+input resolution too large, tensor size 150470656 (max 4294967295)
+[denoiser] optixDenoiserComputeMemoryResources failed (OptixResult 7001)
+[renderer] denoiser unavailable: optixDenoiserComputeMemoryResources failed (OptixResult 7001)
+[headless] dist\buddha_64k_whole_nebular.png
+[headless] 15360×8640, 6000 frames, palette=0, centre=(-0.750000, 0.000000), scale=1.3000e+00
+[headless]   frame 0 / 6000  (705461932 orbits/s, 1M total, b=0.00e+00 miner=0% batch=2048K)
+[headless]   frame 512 / 6000  (866229535 orbits/s, 17986M total, b=0.00e+00 miner=0% batch=33837K)
+[headless]   frame 1024 / 6000  (879532031 orbits/s, 35537M total, b=0.00e+00 miner=0% batch=34356K)
+[headless]   frame 1536 / 6000  (881025969 orbits/s, 54667M total, b=0.00e+00 miner=0% batch=34415K)
+[headless]   frame 2048 / 6000  (955284009 orbits/s, 73648M total, b=0.00e+00 miner=0% batch=37315K)
+[headless]   frame 2560 / 6000  (961263392 orbits/s, 92720M total, b=0.00e+00 miner=0% batch=37549K)
+[headless]   frame 3072 / 6000  (852208477 orbits/s, 111730M total, b=0.00e+00 miner=0% batch=33289K)
+[headless]   frame 3584 / 6000  (894298922 orbits/s, 129822M total, b=0.00e+00 miner=0% batch=34933K)
+[headless]   frame 4096 / 6000  (914680479 orbits/s, 148446M total, b=0.00e+00 miner=0% batch=35729K)
+[headless]   frame 4608 / 6000  (816415100 orbits/s, 166933M total, b=0.00e+00 miner=0% batch=31891K)
+[headless]   frame 5120 / 6000  (957929045 orbits/s, 185159M total, b=0.00e+00 miner=0% batch=37419K)
+[headless]   frame 5632 / 6000  (914732428 orbits/s, 204853M total, b=0.00e+00 miner=0% batch=35731K)
+[raw] wrote dist\buddha_64k_whole.bb64 (15360x8640, 4.25 GB, 218371041904 proposals)
+[headless] wrote dist\buddha_64k_whole_nebular.png (15360×8640) in 290.8 s

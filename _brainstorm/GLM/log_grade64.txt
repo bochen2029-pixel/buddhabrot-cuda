@@ -1,0 +1,1 @@
+wrote dist\buddha_64k_whole_GRADED_eq_c2_g10.png (15360x8640, mode=eq, w=0.35)

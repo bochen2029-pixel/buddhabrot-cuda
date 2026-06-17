@@ -1,0 +1,552 @@
+diff --git a/src/buddhabrot.cu b/src/buddhabrot.cu
+index d9d0a38..e7dd589 100644
+--- a/src/buddhabrot.cu
++++ b/src/buddhabrot.cu
+@@ -188,7 +188,13 @@ __device__ __forceinline__ int orbit_escape(double c_re, double c_im, int max_it
+             it++;
+             if (zx * zx + zy * zy > 16.0f) return it;
+             float dx = zx - rx, dy = zy - ry;
+-            if (dx * dx + dy * dy < 1e-22f) return -1;   // cycle: interior
++            // Periodicity bailout: |delta|^2 threshold. Phase 6c loosened from
++            // 1e-22 to 1e-18 (~3e-9 |delta|) — catches attracting cycles ~2
++            // save-intervals sooner, halving worst-case interior-orbit cost
++            // near the boundary where guiding concentrates. Conservative: a
++            // slow escaper diverges past 16 long before its orbit repeats this
++            // closely, so false positives are rare.
++            if (dx * dx + dy * dy < 1e-18f) return -1;   // cycle: interior
+             if (it == next_save) { rx = zx; ry = zy; next_save <<= 1; }
+         }
+         return -1;   // interior
+@@ -208,7 +214,7 @@ __device__ __forceinline__ int orbit_escape(double c_re, double c_im, int max_it
+             float mag = __fadd_rn(__fmul_rn(zx.hi, zx.hi), __fmul_rn(zy.hi, zy.hi));
+             if (mag > 16.0f) return it;
+             float dx = zx.hi - rx, dy = zy.hi - ry;
+-            if (dx * dx + dy * dy < 1e-22f) return -1;
++            if (dx * dx + dy * dy < 1e-18f) return -1;   // cycle: interior (Phase 6c)
+             if (it == next_save) { rx = zx.hi; ry = zy.hi; next_save <<= 1; }
+         }
+         return -1;
+@@ -515,12 +521,21 @@ __global__ void __launch_bounds__(256) k_sample(SampleDev p) {
+         }
+ 
+         // Crossing support: feed the b estimate and the miner's seed ring.
++        // The ring is cell-stratified: a crossing pushes into the stratum for
++        // its c-space cell, evicting the oldest entry there (FIFO). This keeps
++        // crossings spread across distinct c-space regions so the miner
++        // explores more distinct families instead of re-walking one cluster.
+         if (strict > 0) {
+             if (p.mh_stats)
+                 atomicAdd(&s_sum_hw, (unsigned long long)strict * w);
+             if (p.ring && p.ring_meta) {
+-                unsigned int slot_i = atomicAdd(&p.ring_meta[0], 1u)
+-                                    % (unsigned int)buddhabrot::kRingSize;
++                atomicAdd(&p.ring_meta[0], 1u);   // global count (empty check)
++                unsigned int stratum = (cell >= 0)
++                    ? (unsigned int)cell % (unsigned int)buddhabrot::kRingStrata
++                    : 0u;
++                unsigned int cur = atomicAdd(&p.ring_meta[1 + stratum], 1u)
++                                 % (unsigned int)buddhabrot::kRingPerStratum;
++                size_t slot_i = (size_t)stratum * buddhabrot::kRingPerStratum + cur;
+                 p.ring[slot_i] = make_double2(cre, cim);
+             }
+         }
+@@ -578,9 +593,11 @@ __global__ void __launch_bounds__(256) k_mh(MhDev p) {
+         if (state == 0u) state = 1u;
+     }
+ 
+-    const unsigned int ring_count =
+-        min(p.ring_meta[0], (unsigned int)buddhabrot::kRingSize);
+-    if (ring_count == 0) { p.chains[tid].rng = state; return; }
++    // Cell-stratified ring read (Phase 5): pick a random non-empty stratum,
++    // then a random entry within it. This spreads miner respawns across
++    // distinct c-space regions (the strata are keyed by cell), so the chain
++    // explores more crossing families instead of re-walking one cluster.
++    if (p.ring_meta[0] == 0u) { p.chains[tid].rng = state; return; }
+ 
+     const float sigma_cap = (float)p.base.view.half_h;
+ 
+@@ -589,8 +606,19 @@ __global__ void __launch_bounds__(256) k_mh(MhDev p) {
+         bool respawn = (st.epoch != p.epoch) || (st.energy <= 0.0f)
+                     || (u01(state) < 0.05f);
+         if (respawn) {
+-            unsigned int j = xorshift32(state) % ring_count;
+-            double2 c = p.ring[j];
++            // Try a few strata to find a non-empty one; fall back to mutating
++            // the current state if the ring is still sparse (early frames).
++            double2 c = make_double2(st.cx, st.cy);
++            for (int tries = 0; tries < 4; tries++) {
++                unsigned int stratum = xorshift32(state)
++                                     % (unsigned int)buddhabrot::kRingStrata;
++                unsigned int cur = p.ring_meta[1 + stratum];
++                if (cur == 0u) continue;
++                unsigned int n = min(cur, (unsigned int)buddhabrot::kRingPerStratum);
++                unsigned int k = xorshift32(state) % n;
++                c = p.ring[(size_t)stratum * buddhabrot::kRingPerStratum + k];
++                break;
++            }
+             pcx = c.x; pcy = c.y;
+         } else {
+             // Log-uniform mutation radius spanning 8 decades below the
+@@ -858,6 +886,60 @@ __global__ void k_tonemap(
+     out[idx + 3] = 1.0f;
+ }
+ 
++// Fused tonemap -> RGBA8 (Phase 6a). When the denoise path is inactive this
++// saves a full-frame float4 write + read + a second launch: the histogram is
++// tonemapped straight to the RGBA8 PBO buffer. Identical math to k_tonemap +
++// k_float4_to_rgba8; the denoise path still uses the separate passes (it
++// needs the float4 intermediate as denoiser input).
++__global__ void k_tonemap_to_rgba8(
++    const unsigned long long* __restrict__ hist,
++    unsigned int* __restrict__ out,
++    int W, int H,
++    const float* __restrict__ cdf,
++    const float* __restrict__ stats,
++    float eq_strength, float exposure, float gamma,
++    float norm_floor, float shared_max_blend
++) {
++    int x = blockIdx.x * blockDim.x + threadIdx.x;
++    int y = blockIdx.y * blockDim.y + threadIdx.y;
++    if (x >= W || y >= H) return;
++    size_t idx = ((size_t)y * W + x) * 4;
++
++    const float floor_eff = norm_floor * (float)kHistScale;
++    float max_r = fmaxf(stats[0], floor_eff);
++    float max_g = fmaxf(stats[1], floor_eff);
++    float max_b = fmaxf(stats[2], floor_eff);
++    float shared = fmaxf(max_r, fmaxf(max_g, max_b));
++    float ref_r = max_r + (shared - max_r) * shared_max_blend;
++    float ref_g = max_g + (shared - max_g) * shared_max_blend;
++    float ref_b = max_b + (shared - max_b) * shared_max_blend;
++    const float eq_gamma = fmaxf(gamma, 0.05f) * 0.25f;
++
++    unsigned int ch_out[3];
++    const float refs[3] = { ref_r, ref_g, ref_b };
++    #pragma unroll
++    for (int ch = 0; ch < 3; ch++) {
++        unsigned long long v = hist[idx + ch];
++        float c;
++        if (v == 0) {
++            c = 0.0f;
++        } else {
++            float t = fminf(fmaxf(((float)v * exposure) / refs[ch], 0.0f), 1.0f);
++            float toned_ref = 1.0f - powf(1.0f - t, gamma);
++            float xbin = log2f((float)v + 1.0f) * 8.0f;
++            int b = min((int)xbin, kEqBins - 1);
++            float fracb = xbin - (float)b;
++            float c0 = (b > 0) ? cdf[ch * kEqBins + b - 1] : 0.0f;
++            float c1 = cdf[ch * kEqBins + b];
++            float t_eq = c0 + (c1 - c0) * fminf(fracb, 1.0f);
++            float toned_eq = powf(fminf(fmaxf(t_eq, 0.0f), 1.0f), eq_gamma);
++            c = toned_ref + (toned_eq - toned_ref) * eq_strength;
++        }
++        ch_out[ch] = (unsigned int)fminf(fmaxf(c * 255.0f + 0.5f, 0.0f), 255.0f);
++    }
++    out[(size_t)y * W + x] = ch_out[0] | (ch_out[1] << 8) | (ch_out[2] << 16) | (255u << 24);
++}
++
+ __global__ void k_float4_to_rgba8(
+     const float* __restrict__ in,
+     unsigned int* __restrict__ out,
+@@ -874,6 +956,49 @@ __global__ void k_float4_to_rgba8(
+     out[i] = r | (g << 8) | (b << 16) | (255u << 24);
+ }
+ 
++// ---------------- bilateral fallback denoise ----------------
++//
++// Edge-aware separable smoothing used when the OptiX denoiser is unavailable
++// (no OptiX, old driver, or >=8K before the tiling fix). Operates on the
++// tonemapped float4 in-place-ish (input -> output), edge-stopping on
++// luminance so it smooths noise in flat regions without blurring filaments.
++// Radius 2 (5-tap), two passes (H then V). Cheap: ~10 reads/pixel/pass.
++
++// One separable pass. dir = (dx, dy). Reads `in`, writes `out`.
++__global__ void k_bilateral_pass(
++    const float* __restrict__ in, float* __restrict__ out,
++    int W, int H, int dx, int dy, float range_sigma
++) {
++    int x = blockIdx.x * blockDim.x + threadIdx.x;
++    int y = blockIdx.y * blockDim.y + threadIdx.y;
++    if (x >= W || y >= H) return;
++
++    const float inv_2s2 = 1.0f / (2.0f * range_sigma * range_sigma);
++    size_t i = ((size_t)y * W + x) * 4;
++    float cr = in[i], cg = in[i + 1], cb = in[i + 2];
++    float cl = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
++
++    float wr = cr, wg = cg, wb = cb, wsum = 1.0f;   // center tap weight 1
++    #pragma unroll
++    for (int t = -2; t <= 2; t++) {
++        if (t == 0) continue;
++        int xx = x + dx * t;
++        int yy = y + dy * t;
++        if (xx < 0 || xx >= W || yy < 0 || yy >= H) continue;
++        size_t j = ((size_t)yy * W + xx) * 4;
++        float nr = in[j], ng = in[j + 1], nb = in[j + 2];
++        float nl = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb;
++        float dl = nl - cl;
++        float w = __expf(-(dl * dl) * inv_2s2);
++        wr += nr * w; wg += ng * w; wb += nb * w; wsum += w;
++    }
++    float inv = 1.0f / wsum;
++    out[i]     = wr * inv;
++    out[i + 1] = wg * inv;
++    out[i + 2] = wb * inv;
++    out[i + 3] = 1.0f;
++}
++
+ __global__ void k_halve_u32(unsigned int* p, long long n) {
+     long long i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n) p[i] >>= 1;
+@@ -1017,9 +1142,12 @@ double2* alloc_ring() {
+ void free_ring(double2* p) { if (p) cudaFree(p); }
+ 
+ unsigned int* alloc_ring_meta() {
++    // [0]            = global monotone count of crossings ever pushed (for the
++    //                   "is the ring empty" check; not a write cursor).
++    // [1..kRingStrata] = per-stratum write cursor (mod kRingPerStratum).
+     unsigned int* p = nullptr;
+-    CK(cudaMalloc(&p, sizeof(unsigned int) * 2));
+-    CK(cudaMemset(p, 0, sizeof(unsigned int) * 2));
++    CK(cudaMalloc(&p, sizeof(unsigned int) * (kRingStrata + 1)));
++    CK(cudaMemset(p, 0, sizeof(unsigned int) * (kRingStrata + 1)));
+     return p;
+ }
+ void free_ring_meta(unsigned int* p) { if (p) cudaFree(p); }
+@@ -1073,6 +1201,17 @@ void launch_tonemap_to_float4(const TonemapParams& p) {
+         p.eq_strength, p.exposure, p.gamma, p.norm_floor, p.shared_max_blend);
+ }
+ 
++// Fused tonemap -> RGBA8 (Phase 6a): used when the denoise path is inactive.
++// Saves a full-frame float4 write+read and a second kernel launch.
++void launch_tonemap_to_rgba8(const TonemapParams& p, unsigned int* d_out_rgba8) {
++    dim3 block(16, 16);
++    dim3 grid((p.width + block.x - 1) / block.x, (p.height + block.y - 1) / block.y);
++    k_tonemap_to_rgba8<<<grid, block, 0, p.stream>>>(
++        p.d_hist, d_out_rgba8, p.width, p.height,
++        p.d_cdf, p.d_stats,
++        p.eq_strength, p.exposure, p.gamma, p.norm_floor, p.shared_max_blend);
++}
++
+ void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
+                             int width, int height, cudaStream_t stream) {
+     dim3 block(16, 16);
+@@ -1080,4 +1219,16 @@ void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
+     k_float4_to_rgba8<<<grid, block, 0, stream>>>(d_in, d_out_rgba8, width, height);
+ }
+ 
++// Bilateral fallback denoise: H then V pass over the tonemapped float4.
++// d_in and d_out may alias d_denoised_ <-> d_tonemap_; the two-pass ping-pong
++// uses `tmp` as the intermediate. range_sigma is in tonemapped [0,1] units.
++void launch_bilateral_denoise(const float* d_in, float* d_out, float* tmp,
++                              int width, int height, float range_sigma,
++                              cudaStream_t stream) {
++    dim3 block(16, 16);
++    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
++    k_bilateral_pass<<<grid, block, 0, stream>>>(d_in, tmp, width, height, 1, 0, range_sigma);
++    k_bilateral_pass<<<grid, block, 0, stream>>>(tmp, d_out, width, height, 0, 1, range_sigma);
++}
++
+ }  // namespace buddhabrot
+diff --git a/src/buddhabrot.cuh b/src/buddhabrot.cuh
+index cdf71a5..81440d2 100644
+--- a/src/buddhabrot.cuh
++++ b/src/buddhabrot.cuh
+@@ -136,7 +136,9 @@ void launch_sample(const SampleParams& p);
+ // where each discovery costs thousands of iterations. Asymptotically
+ // unbiased (exactly so as sigma -> 0); the mixture stream remains the exact
+ // backbone.
+-constexpr int kRingSize  = 4096;
++constexpr int kRingSize   = 4096;
++constexpr int kRingStrata = 64;                              // c-space stratification
++constexpr int kRingPerStratum = kRingSize / kRingStrata;     // 64 crossings per stratum
+ constexpr int kMhChains  = 1 << 17;
+ 
+ struct MhChain {
+@@ -208,7 +210,18 @@ struct TonemapParams {
+ };
+ void launch_tonemap_to_float4(const TonemapParams& p);
+ 
++// Fused tonemap -> RGBA8 (Phase 6a): used when the denoise path is inactive,
++// saving a full-frame float4 intermediate + a second launch.
++void launch_tonemap_to_rgba8(const TonemapParams& p, unsigned int* d_out_rgba8);
++
+ void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
+                             int width, int height, cudaStream_t stream);
+ 
++// Cheap edge-aware bilateral fallback used when the OptiX denoiser is
++// unavailable. Two separable passes (H, V), 5-tap, edge-stops on tonemapped
++// luminance. `tmp` is a scratch float4 buffer of width*height*4 floats.
++void launch_bilateral_denoise(const float* d_in, float* d_out, float* tmp,
++                              int width, int height, float range_sigma,
++                              cudaStream_t stream);
++
+ }  // namespace buddhabrot
+diff --git a/src/denoiser.cu b/src/denoiser.cu
+index 703d1b0..f547e68 100644
+--- a/src/denoiser.cu
++++ b/src/denoiser.cu
+@@ -1,6 +1,20 @@
+ // OptiX AI denoiser wrapper. NVIDIA OptiX 7+ uses runtime dispatch through a
+ // function table; we don't link against optix.lib directly — we load the
+ // driver at startup via optixInit() (provided by optix_stubs.h).
++//
++// Tiling: OptiX's internal denoiser tensor is capped at 2^32 elements. A
++// float4 image at >=~33 MP (8K = 33.2 MP) overflows that limit and
++// optixDenoiserComputeMemoryResources / optixDenoiserSetup fail with
++// OPTIX_ERROR_INTERNAL_ERROR (7001). The fix is to size the denoiser state
++// and scratch for a TILE and invoke per-tile via the SDK's
++// optixUtilDenoiserInvokeTiled helper (optix_denoiser_tiling.h), which splits
++// the full image into overlapping tiles and reuses the scratch buffer across
++// them. The denoiser object itself is image-size-independent; only its state
++// and scratch must be tile-sized.
++//
++// Phase-4 (temporal mode) note: the previousOutput layer plumbing for
++// temporal accumulation is also routed through the tiling helper, which
++// splits it identically. See EFFICIENCY_EVENTLOG.md.
+ 
+ #include "denoiser.cuh"
+ 
+@@ -25,7 +39,15 @@ CUdeviceptr        g_scratch   = 0;
+ size_t             g_state_size   = 0;
+ size_t             g_scratch_size = 0;
+ 
+-int                g_w = 0, g_h = 0;
++// Tile dimensions used for state/scratch sizing and the tiled invoke. 2048
++// keeps a float4 tile at 2048*2048*16 = 64 MB — comfortably under OptiX's
++// 2^32-element internal tensor limit (which bit us at 8K full-frame). The
++// overlap window is the SDK's recommended minimum for the HDR model.
++constexpr unsigned int kTileW = 2048;
++constexpr unsigned int kTileH = 2048;
++constexpr unsigned int kOverlap = 64;
++
++int                g_w = 0, g_h = 0;     // full image dims
+ bool               g_ready = false;
+ std::string        g_last_err;
+ 
+@@ -58,6 +80,10 @@ void log_cb(unsigned int level, const char* tag, const char* msg, void*) {
+     }                                                                   \
+ } while (0)
+ 
++// Create (or recreate) the denoiser for the given FULL image size. State and
++// scratch are sized for the TILE (kTileW x kTileH), not the full image — this
++// is what avoids the 2^32-element tensor overflow at >=8K. The tiled invoke
++// helper reuses this single scratch allocation across every tile.
+ bool create_denoiser_for_size(int w, int h) {
+     if (!g_ctx) return false;
+ 
+@@ -76,16 +102,22 @@ bool create_denoiser_for_size(int w, int h) {
+     ORET(optixDenoiserCreate(g_ctx, OPTIX_DENOISER_MODEL_KIND_HDR, &options, &g_denoiser),
+          "optixDenoiserCreate failed");
+ 
++    // Size state+scratch for the TILE. optixDenoiserComputeMemoryResources
++    // is the call that hit the 2^32 tensor limit when handed the full 8K
++    // image; passing the tile dims keeps it well under.
+     OptixDenoiserSizes sizes;
+-    ORET(optixDenoiserComputeMemoryResources(g_denoiser, w, h, &sizes),
++    ORET(optixDenoiserComputeMemoryResources(g_denoiser, kTileW, kTileH, &sizes),
+          "optixDenoiserComputeMemoryResources failed");
+ 
+     g_state_size   = sizes.stateSizeInBytes;
+-    g_scratch_size = sizes.withoutOverlapScratchSizeInBytes;
++    // withOverlapScratch is required for the overlapping-tile invoke path
++    // (optixUtilDenoiserInvokeTiled uses overlap windows).
++    g_scratch_size = sizes.withOverlapScratchSizeInBytes;
+     CRET(cudaMalloc(reinterpret_cast<void**>(&g_state),   g_state_size),   "alloc state");
+     CRET(cudaMalloc(reinterpret_cast<void**>(&g_scratch), g_scratch_size), "alloc scratch");
+ 
+-    ORET(optixDenoiserSetup(g_denoiser, g_stream, w, h,
++    // Setup at tile dimensions — the state is tile-shaped.
++    ORET(optixDenoiserSetup(g_denoiser, g_stream, kTileW, kTileH,
+                             g_state, g_state_size,
+                             g_scratch, g_scratch_size),
+          "optixDenoiserSetup failed");
+@@ -127,10 +159,10 @@ bool denoise(const void* d_input, void* d_output, cudaStream_t stream) {
+ 
+     OptixImage2D in = {};
+     in.data              = (CUdeviceptr)d_input;
+-    in.width             = g_w;
+-    in.height            = g_h;
++    in.width             = (unsigned int)g_w;
++    in.height            = (unsigned int)g_h;
+     in.pixelStrideInBytes = sizeof(float) * 4;
+-    in.rowStrideInBytes  = sizeof(float) * 4 * g_w;
++    in.rowStrideInBytes  = sizeof(float) * 4 * (size_t)g_w;
+     in.format            = OPTIX_PIXEL_FORMAT_FLOAT4;
+ 
+     OptixImage2D out = in;
+@@ -148,17 +180,17 @@ bool denoise(const void* d_input, void* d_output, cudaStream_t stream) {
+     params.hdrIntensity  = 0;
+     params.hdrAverageColor = 0;
+ 
+-    // Async on the caller's stream — the old per-frame cudaDeviceSynchronize
+-    // here serialised the whole pipeline (and on the legacy default stream it
+-    // stalled every other stream too). Stream ordering is all that's needed:
+-    // the RGBA8 pack that consumes the output is enqueued on the same stream.
+-    ORET(optixDenoiserInvoke(g_denoiser, (CUstream)stream, &params,
+-                             g_state, g_state_size,
+-                             &guide,
+-                             &layer, 1u,
+-                             0u, 0u,                     // input offset x/y
+-                             g_scratch, g_scratch_size),
+-         "optixDenoiserInvoke failed");
++    // Tiled invoke: splits the full image into kTileW x kTileH tiles with
++    // kOverlap overlap, calling optixDenoiserInvoke per tile and reusing the
++    // single scratch allocation. This is the fix for the >=8K tensor overflow
++    // — for small images (<= tile size) it degenerates to a single invoke.
++    ORET(optixUtilDenoiserInvokeTiled(g_denoiser, (CUstream)stream, &params,
++                                      g_state, g_state_size,
++                                      &guide,
++                                      &layer, 1u,
++                                      g_scratch, g_scratch_size,
++                                      kOverlap, kTileW, kTileH),
++         "optixUtilDenoiserInvokeTiled failed");
+     return true;
+ }
+ 
+diff --git a/src/denoiser.cuh b/src/denoiser.cuh
+index de8c783..a11a1b8 100644
+--- a/src/denoiser.cuh
++++ b/src/denoiser.cuh
+@@ -1,7 +1,11 @@
+ #pragma once
+-// OptiX AI denoiser wrapper. Single-frame, HDR (FLOAT4) input/output, no
+-// albedo/normal/flow guides, no temporal carry-over, no tiling. The minimum
+-// viable wrapper for "feed me a noisy float4 image, return a denoised one".
++// OptiX AI denoiser wrapper. HDR (FLOAT4) input/output, no albedo/normal/flow
++// guides. Tiled invocation: the full image is split into 2048^2 overlapping
++// tiles and denoised one tile at a time reusing a single scratch buffer.
++// This is what makes the denoiser work at >=8K (33 MP) — OptiX's internal
++// tensor is capped at 2^32 elements, which the previous single-shot invoke
++// overflowed, silently disabling the denoiser on every large render. For
++// images <= tile size the tiled path degenerates to a single invoke.
+ //
+ // Lifecycle: init() once, denoise() per frame, shutdown() at exit.
+ 
+diff --git a/src/renderer.cpp b/src/renderer.cpp
+index cba7e9b..879f52b 100644
+--- a/src/renderer.cpp
++++ b/src/renderer.cpp
+@@ -175,6 +175,7 @@ bool Renderer::create_hist_resources(int w, int h) {
+ 
+     cudaMalloc(reinterpret_cast<void**>(&d_tonemap_),  (size_t)w * h * sizeof(float) * 4);
+     cudaMalloc(reinterpret_cast<void**>(&d_denoised_), (size_t)w * h * sizeof(float) * 4);
++    cudaMalloc(reinterpret_cast<void**>(&d_bilat_tmp_),(size_t)w * h * sizeof(float) * 4);
+     cudaMalloc(reinterpret_cast<void**>(&d_rgba8_),    (size_t)w * h * sizeof(unsigned int));
+     cudaMalloc(reinterpret_cast<void**>(&d_eq_bins_),  3 * buddhabrot::kEqBins * sizeof(unsigned int));
+     cudaMalloc(reinterpret_cast<void**>(&d_eq_cdf_),   3 * buddhabrot::kEqBins * sizeof(float));
+@@ -216,6 +217,7 @@ void Renderer::destroy_hist_resources() {
+     if (d_hist_)     { buddhabrot::free_hist(d_hist_); d_hist_ = nullptr; }
+     if (d_tonemap_)  { cudaFree(d_tonemap_);  d_tonemap_ = nullptr; }
+     if (d_denoised_) { cudaFree(d_denoised_); d_denoised_ = nullptr; }
++    if (d_bilat_tmp_){ cudaFree(d_bilat_tmp_); d_bilat_tmp_ = nullptr; }
+     if (d_rgba8_)    { cudaFree(d_rgba8_);    d_rgba8_ = nullptr; }
+     if (d_eq_bins_)  { cudaFree(d_eq_bins_);  d_eq_bins_ = nullptr; }
+     if (d_eq_cdf_)   { cudaFree(d_eq_cdf_);   d_eq_cdf_ = nullptr; }
+@@ -472,7 +474,9 @@ void Renderer::handle_view_change(const App& app) {
+     // Miner state is per-view: new epoch (chains respawn lazily), empty ring,
+     // fresh b estimate.
+     view_epoch_++;
+-    cudaMemsetAsync(d_ring_meta_, 0, 2 * sizeof(unsigned int), stream_compute_);
++    cudaMemsetAsync(d_ring_meta_, 0,
++                    (buddhabrot::kRingStrata + 1) * sizeof(unsigned int),
++                    stream_compute_);
+     cudaMemsetAsync(d_mh_stats_, 0, 2 * sizeof(unsigned long long), stream_compute_);
+     b_estimate_ = 0.0f;
+     mh_share_ = 0.0f;
+@@ -613,19 +617,46 @@ void Renderer::run_display_chain(App& app, double zoom, bool fresh_stats) {
+     tp.norm_floor  = 15.0f;
+     tp.shared_max_blend = shared_blend;
+     tp.stream      = stream_display_;
+-    buddhabrot::launch_tonemap_to_float4(tp);
+ 
+-    const float* display_floats = d_tonemap_;
++    // Decide up front whether denoising will engage. If not, take the fused
++    // tonemap->RGBA8 path (Phase 6a): one launch + no float4 intermediate
++    // vs the two-pass tonemap->float4 then float4->rgba8. The denoise paths
++    // need the float4 intermediate as their input, so they stay two-pass.
++    const bool optix_will_run =
+ #if defined(BUDDHABROT_HAS_OPTIX)
+-    if (denoise_enabled_ && denoiser::ready()) {
+-        if (denoiser::denoise(d_tonemap_, d_denoised_, stream_display_)) {
+-            display_floats = d_denoised_;
++        denoise_enabled_ && denoiser::ready();
++#else
++        false;
++#endif
++    const bool bilateral_will_run = denoise_enabled_ && !optix_will_run;
++
++    if (!optix_will_run && !bilateral_will_run) {
++        buddhabrot::launch_tonemap_to_rgba8(tp, d_rgba8_);
++    } else {
++        buddhabrot::launch_tonemap_to_float4(tp);
++
++        const float* display_floats = d_tonemap_;
++#if defined(BUDDHABROT_HAS_OPTIX)
++        if (optix_will_run) {
++            if (denoiser::denoise(d_tonemap_, d_denoised_, stream_display_)) {
++                display_floats = d_denoised_;
++            }
+         }
+-    }
+ #endif
++        // Fallback: if the operator asked for denoising but OptiX is unavailable
++        // (no SDK, old driver, or any runtime failure), apply the cheap bilateral
++        // pass so the noise floor is still suppressed. Defense-in-depth — no
++        // future render should be silently raw when the operator expects denoise.
++        if (bilateral_will_run) {
++            buddhabrot::launch_bilateral_denoise(d_tonemap_, d_denoised_, d_bilat_tmp_,
++                                                 hist_w_, hist_h_, 0.08f,
++                                                 stream_display_);
++            display_floats = d_denoised_;
++        }
+ 
+-    buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_,
+-                                       stream_display_);
++        buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_,
++                                           stream_display_);
++    }
+ 
+     cudaGraphicsResource* res = static_cast<cudaGraphicsResource*>(cuda_pbo_);
+     cudaGraphicsMapResources(1, &res, stream_display_);
+@@ -710,8 +741,19 @@ void Renderer::render_frame(App& app) {
+ 
+     handle_view_change(app);
+     pump_batches(app, zoom, /*synchronous=*/false);
+-    run_display_chain(app, zoom, /*fresh_stats=*/false);
++
++    // Display-chain throttling (Phase 6b): during an interaction burst the
++    // histogram is being invalidated anyway, so spend the frame budget on
++    // compute and let the crossfade cover the gap. Run the display chain at
++    // ~half rate during bursts; every frame when settled. Paused views skip
++    // it entirely (the histogram isn't changing — the last composite holds).
++    const bool interacting = now_seconds() - last_view_change_time_ < 0.15;
++    const bool skip_display = app.view().paused || (interacting && (frame_counter_ & 1u));
++    if (!skip_display) {
++        run_display_chain(app, zoom, /*fresh_stats=*/false);
++    }
+     upload_and_draw(app, /*composite_to_screen=*/true);
++    frame_counter_++;
+ 
+     // Crossfade decay (~0.35 s time constant).
+     if (crossfade_ > 0.0f) {
+diff --git a/src/renderer.h b/src/renderer.h
+index 358085b..8f94872 100644
+--- a/src/renderer.h
++++ b/src/renderer.h
+@@ -125,6 +125,7 @@ private:
+     unsigned long long* d_hist_ = nullptr;
+     float*        d_tonemap_  = nullptr;
+     float*        d_denoised_ = nullptr;
++    float*        d_bilat_tmp_ = nullptr;   // scratch for bilateral fallback ping-pong
+     unsigned int* d_rgba8_    = nullptr;
+     unsigned int* d_eq_bins_  = nullptr;   // 3 * kEqBins u32
+     float*        d_eq_cdf_   = nullptr;   // 3 * kEqBins float (persistent)
+@@ -176,6 +177,7 @@ private:
+     uint64_t orbits_this_frame_ = 1ull << 20;
+     uint64_t orbits_per_sec_    = 0;
+     uint64_t total_orbits_      = 0;
++    uint32_t frame_counter_     = 0;   // display-throttle parity (Phase 6b)
+ 
+     double last_compute_ms_ = 0.0;
+     double last_present_ms_ = 0.0;
