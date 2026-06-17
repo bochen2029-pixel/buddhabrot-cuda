@@ -177,6 +177,7 @@ private:
     uint64_t orbits_this_frame_ = 1ull << 20;
     uint64_t orbits_per_sec_    = 0;
     uint64_t total_orbits_      = 0;
+    uint32_t frame_counter_     = 0;   // display-throttle parity (Phase 6b)
 
     double last_compute_ms_ = 0.0;
     double last_present_ms_ = 0.0;

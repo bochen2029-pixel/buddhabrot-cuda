@@ -188,7 +188,13 @@ __device__ __forceinline__ int orbit_escape(double c_re, double c_im, int max_it
             it++;
             if (zx * zx + zy * zy > 16.0f) return it;
             float dx = zx - rx, dy = zy - ry;
-            if (dx * dx + dy * dy < 1e-22f) return -1;   // cycle: interior
+            // Periodicity bailout: |delta|^2 threshold. Phase 6c loosened from
+            // 1e-22 to 1e-18 (~3e-9 |delta|) — catches attracting cycles ~2
+            // save-intervals sooner, halving worst-case interior-orbit cost
+            // near the boundary where guiding concentrates. Conservative: a
+            // slow escaper diverges past 16 long before its orbit repeats this
+            // closely, so false positives are rare.
+            if (dx * dx + dy * dy < 1e-18f) return -1;   // cycle: interior
             if (it == next_save) { rx = zx; ry = zy; next_save <<= 1; }
         }
         return -1;   // interior
@@ -208,7 +214,7 @@ __device__ __forceinline__ int orbit_escape(double c_re, double c_im, int max_it
             float mag = __fadd_rn(__fmul_rn(zx.hi, zx.hi), __fmul_rn(zy.hi, zy.hi));
             if (mag > 16.0f) return it;
             float dx = zx.hi - rx, dy = zy.hi - ry;
-            if (dx * dx + dy * dy < 1e-22f) return -1;
+            if (dx * dx + dy * dy < 1e-18f) return -1;   // cycle: interior (Phase 6c)
             if (it == next_save) { rx = zx.hi; ry = zy.hi; next_save <<= 1; }
         }
         return -1;
@@ -880,6 +886,60 @@ __global__ void k_tonemap(
     out[idx + 3] = 1.0f;
 }
 
+// Fused tonemap -> RGBA8 (Phase 6a). When the denoise path is inactive this
+// saves a full-frame float4 write + read + a second launch: the histogram is
+// tonemapped straight to the RGBA8 PBO buffer. Identical math to k_tonemap +
+// k_float4_to_rgba8; the denoise path still uses the separate passes (it
+// needs the float4 intermediate as denoiser input).
+__global__ void k_tonemap_to_rgba8(
+    const unsigned long long* __restrict__ hist,
+    unsigned int* __restrict__ out,
+    int W, int H,
+    const float* __restrict__ cdf,
+    const float* __restrict__ stats,
+    float eq_strength, float exposure, float gamma,
+    float norm_floor, float shared_max_blend
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    size_t idx = ((size_t)y * W + x) * 4;
+
+    const float floor_eff = norm_floor * (float)kHistScale;
+    float max_r = fmaxf(stats[0], floor_eff);
+    float max_g = fmaxf(stats[1], floor_eff);
+    float max_b = fmaxf(stats[2], floor_eff);
+    float shared = fmaxf(max_r, fmaxf(max_g, max_b));
+    float ref_r = max_r + (shared - max_r) * shared_max_blend;
+    float ref_g = max_g + (shared - max_g) * shared_max_blend;
+    float ref_b = max_b + (shared - max_b) * shared_max_blend;
+    const float eq_gamma = fmaxf(gamma, 0.05f) * 0.25f;
+
+    unsigned int ch_out[3];
+    const float refs[3] = { ref_r, ref_g, ref_b };
+    #pragma unroll
+    for (int ch = 0; ch < 3; ch++) {
+        unsigned long long v = hist[idx + ch];
+        float c;
+        if (v == 0) {
+            c = 0.0f;
+        } else {
+            float t = fminf(fmaxf(((float)v * exposure) / refs[ch], 0.0f), 1.0f);
+            float toned_ref = 1.0f - powf(1.0f - t, gamma);
+            float xbin = log2f((float)v + 1.0f) * 8.0f;
+            int b = min((int)xbin, kEqBins - 1);
+            float fracb = xbin - (float)b;
+            float c0 = (b > 0) ? cdf[ch * kEqBins + b - 1] : 0.0f;
+            float c1 = cdf[ch * kEqBins + b];
+            float t_eq = c0 + (c1 - c0) * fminf(fracb, 1.0f);
+            float toned_eq = powf(fminf(fmaxf(t_eq, 0.0f), 1.0f), eq_gamma);
+            c = toned_ref + (toned_eq - toned_ref) * eq_strength;
+        }
+        ch_out[ch] = (unsigned int)fminf(fmaxf(c * 255.0f + 0.5f, 0.0f), 255.0f);
+    }
+    out[(size_t)y * W + x] = ch_out[0] | (ch_out[1] << 8) | (ch_out[2] << 16) | (255u << 24);
+}
+
 __global__ void k_float4_to_rgba8(
     const float* __restrict__ in,
     unsigned int* __restrict__ out,
@@ -1137,6 +1197,17 @@ void launch_tonemap_to_float4(const TonemapParams& p) {
     dim3 grid((p.width + block.x - 1) / block.x, (p.height + block.y - 1) / block.y);
     k_tonemap<<<grid, block, 0, p.stream>>>(
         p.d_hist, p.d_out, p.width, p.height,
+        p.d_cdf, p.d_stats,
+        p.eq_strength, p.exposure, p.gamma, p.norm_floor, p.shared_max_blend);
+}
+
+// Fused tonemap -> RGBA8 (Phase 6a): used when the denoise path is inactive.
+// Saves a full-frame float4 write+read and a second kernel launch.
+void launch_tonemap_to_rgba8(const TonemapParams& p, unsigned int* d_out_rgba8) {
+    dim3 block(16, 16);
+    dim3 grid((p.width + block.x - 1) / block.x, (p.height + block.y - 1) / block.y);
+    k_tonemap_to_rgba8<<<grid, block, 0, p.stream>>>(
+        p.d_hist, d_out_rgba8, p.width, p.height,
         p.d_cdf, p.d_stats,
         p.eq_strength, p.exposure, p.gamma, p.norm_floor, p.shared_max_blend);
 }

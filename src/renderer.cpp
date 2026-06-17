@@ -617,29 +617,46 @@ void Renderer::run_display_chain(App& app, double zoom, bool fresh_stats) {
     tp.norm_floor  = 15.0f;
     tp.shared_max_blend = shared_blend;
     tp.stream      = stream_display_;
-    buddhabrot::launch_tonemap_to_float4(tp);
 
-    const float* display_floats = d_tonemap_;
+    // Decide up front whether denoising will engage. If not, take the fused
+    // tonemap->RGBA8 path (Phase 6a): one launch + no float4 intermediate
+    // vs the two-pass tonemap->float4 then float4->rgba8. The denoise paths
+    // need the float4 intermediate as their input, so they stay two-pass.
+    const bool optix_will_run =
 #if defined(BUDDHABROT_HAS_OPTIX)
-    if (denoise_enabled_ && denoiser::ready()) {
-        if (denoiser::denoise(d_tonemap_, d_denoised_, stream_display_)) {
+        denoise_enabled_ && denoiser::ready();
+#else
+        false;
+#endif
+    const bool bilateral_will_run = denoise_enabled_ && !optix_will_run;
+
+    if (!optix_will_run && !bilateral_will_run) {
+        buddhabrot::launch_tonemap_to_rgba8(tp, d_rgba8_);
+    } else {
+        buddhabrot::launch_tonemap_to_float4(tp);
+
+        const float* display_floats = d_tonemap_;
+#if defined(BUDDHABROT_HAS_OPTIX)
+        if (optix_will_run) {
+            if (denoiser::denoise(d_tonemap_, d_denoised_, stream_display_)) {
+                display_floats = d_denoised_;
+            }
+        }
+#endif
+        // Fallback: if the operator asked for denoising but OptiX is unavailable
+        // (no SDK, old driver, or any runtime failure), apply the cheap bilateral
+        // pass so the noise floor is still suppressed. Defense-in-depth — no
+        // future render should be silently raw when the operator expects denoise.
+        if (bilateral_will_run) {
+            buddhabrot::launch_bilateral_denoise(d_tonemap_, d_denoised_, d_bilat_tmp_,
+                                                 hist_w_, hist_h_, 0.08f,
+                                                 stream_display_);
             display_floats = d_denoised_;
         }
-    }
-#endif
-    // Fallback: if the operator asked for denoising but OptiX is unavailable
-    // (no SDK, old driver, or any runtime failure), apply the cheap bilateral
-    // pass so the noise floor is still suppressed. Defense-in-depth — no
-    // future render should be silently raw when the operator expects denoise.
-    if (denoise_enabled_ && display_floats == d_tonemap_) {
-        buddhabrot::launch_bilateral_denoise(d_tonemap_, d_denoised_, d_bilat_tmp_,
-                                             hist_w_, hist_h_, 0.08f,
-                                             stream_display_);
-        display_floats = d_denoised_;
-    }
 
-    buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_,
-                                       stream_display_);
+        buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_,
+                                           stream_display_);
+    }
 
     cudaGraphicsResource* res = static_cast<cudaGraphicsResource*>(cuda_pbo_);
     cudaGraphicsMapResources(1, &res, stream_display_);
@@ -724,8 +741,19 @@ void Renderer::render_frame(App& app) {
 
     handle_view_change(app);
     pump_batches(app, zoom, /*synchronous=*/false);
-    run_display_chain(app, zoom, /*fresh_stats=*/false);
+
+    // Display-chain throttling (Phase 6b): during an interaction burst the
+    // histogram is being invalidated anyway, so spend the frame budget on
+    // compute and let the crossfade cover the gap. Run the display chain at
+    // ~half rate during bursts; every frame when settled. Paused views skip
+    // it entirely (the histogram isn't changing — the last composite holds).
+    const bool interacting = now_seconds() - last_view_change_time_ < 0.15;
+    const bool skip_display = app.view().paused || (interacting && (frame_counter_ & 1u));
+    if (!skip_display) {
+        run_display_chain(app, zoom, /*fresh_stats=*/false);
+    }
     upload_and_draw(app, /*composite_to_screen=*/true);
+    frame_counter_++;
 
     // Crossfade decay (~0.35 s time constant).
     if (crossfade_ > 0.0f) {

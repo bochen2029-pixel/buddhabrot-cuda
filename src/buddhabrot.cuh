@@ -210,6 +210,10 @@ struct TonemapParams {
 };
 void launch_tonemap_to_float4(const TonemapParams& p);
 
+// Fused tonemap -> RGBA8 (Phase 6a): used when the denoise path is inactive,
+// saving a full-frame float4 intermediate + a second launch.
+void launch_tonemap_to_rgba8(const TonemapParams& p, unsigned int* d_out_rgba8);
+
 void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
                             int width, int height, cudaStream_t stream);
 

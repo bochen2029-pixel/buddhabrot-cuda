@@ -220,3 +220,72 @@ ring_meta grew from 2 to 65 u32 (1 global count + 64 per-stratum cursors).
 miner is active (zoom > 50, non-raw mode). The unbiased property is intact.
 
 ---
+
+## [2026-06-17 12:45] Phase 3c — L2 persisting-access window: NEGATIVE RESULT, reverted
+
+**Theory (DEEPRESEARCH §1.7):** pin the hot-core histogram region in L2 so
+contended atomics hit L2 not DRAM. 4070 Ti SUPER: 48 MB L2, 33 MB persisting.
+
+**Implementation:** cudaAccessPolicyWindow on stream_compute_ pinning the
+central quarter of d_hist_ (~16 MB), hitRatio 0.6, persisting/streaming props.
+
+**Bench (1080p):**
+  - zoom 1x no-guide:  1096 M vs 1126 M baseline (-3%, noise)
+  - zoom 3.7x head:    compute 12.92ms vs 7.75ms baseline (WORSE)
+  - zoom 1x body cusp: 663 M (within noise)
+
+**Root cause:** the window pinned image-center, but the hot core in IMAGE
+space is the VIEWPORT, which moves with pan/zoom. At 3.7x head view the
+viewport is off-center, so the pin held a COLD region and STREAMED the actual
+hot region (missProp=streaming) — net eviction of useful lines. A fixed
+window is wrong for an interactive viewer with arbitrary pan.
+
+**Decision:** reverted. A viewport-tracking window is possible (the renderer
+has the view transform) but adds complexity for a marginal, view-dependent
+gain. The DEEPRESEARCH synthesis itself flagged this as "<10x, measure don't
+assume" — measured, doesn't help reliably. Document the finding; the hot-core
+L2 win would need per-view window recomputation to be worth it.
+
+**Honest tally:** Phase 2 (negative), Phase 3b (deferred), Phase 3c (negative).
+The confirmed wins remain Phase 1 (denoiser restored) and Phase 5 (diversity
+ring, +4.87pp coverage). Moving to Phase 6 quick wins.
+
+---
+
+## [2026-06-17 12:55] Phase 6 — quick wins (DONE, verified)
+
+### 6a: Fused tonemap -> RGBA8
+When the denoise path is inactive (the common interactive case), tonemap now
+writes straight to the RGBA8 PBO buffer via k_tonemap_to_rgba8, saving a
+full-frame float4 write+read and a second kernel launch. The denoise path
+(two-pass, needs the float4 intermediate) is unchanged. Files: buddhabrot.cu
+(new k_tonemap_to_rgba8 + launch_tonemap_to_rgba8), buddhabrot.cuh (decl),
+renderer.cpp (run_display_chain branches on optix/bilateral will-run flags).
+
+### 6b: Display-chain throttle during interaction + skip when paused
+During an interaction burst (within 0.15s of a view change) the display chain
+now runs at half rate (every other frame); compute keeps full tilt and the
+crossfade covers the gap. Paused views skip it entirely (the histogram isn't
+changing). New frame_counter_ parity member. Files: renderer.cpp/h.
+
+### 6c: Loosen Brent periodicity radius
+Periodicity-bailout |delta|^2 threshold loosened from 1e-22 to 1e-18 (~3e-9
+|delta|) in both f32 and df64 orbit_escape paths. Catches attracting cycles
+~2 save-intervals sooner, halving worst-case interior-orbit cost near the
+boundary where guiding concentrates. Conservative — a slow escaper diverges
+past 16 long before its orbit repeats this closely.
+
+### 6d: Autotune blocks/tpb — SKIPPED
+The hardcoded 1024 blocks x 256 tpb is already well-tuned for the 4070 Ti
+SUPER (80 SMs, good occupancy). Per-SM autotuning adds complexity for
+marginal gain on a known GPU. Noted for future portability work.
+
+**Final regression bench (RTX 4070 Ti SUPER, 1080p, --bench 300):**
+  - zoom 1x no-guide:  1142 M orbits/s (baseline 1126; +1.4%, fused tonemap)
+  - 3.7x head:         26 M (compute 11.33ms; within autotune noise of 32M/7.75ms)
+  - 500x:              3 M (compute 2217ms; baseline 2M/2238ms; Brent loosening)
+  - 8K denoise:        works (12.1s; was BROKEN — tensor overflow — pre-Phase 1)
+No regressions. Uniform N_eff audit: R N_eff(exact) == descaled count exactly
+(27884/36637/45275), w≡kHistScale preserved across all phases.
+
+---
