@@ -125,6 +125,7 @@ private:
     unsigned long long* d_hist_ = nullptr;
     float*        d_tonemap_  = nullptr;
     float*        d_denoised_ = nullptr;
+    float*        d_bilat_tmp_ = nullptr;   // scratch for bilateral fallback ping-pong
     unsigned int* d_rgba8_    = nullptr;
     unsigned int* d_eq_bins_  = nullptr;   // 3 * kEqBins u32
     float*        d_eq_cdf_   = nullptr;   // 3 * kEqBins float (persistent)

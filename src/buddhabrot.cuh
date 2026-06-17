@@ -211,4 +211,11 @@ void launch_tonemap_to_float4(const TonemapParams& p);
 void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
                             int width, int height, cudaStream_t stream);
 
+// Cheap edge-aware bilateral fallback used when the OptiX denoiser is
+// unavailable. Two separable passes (H, V), 5-tap, edge-stops on tonemapped
+// luminance. `tmp` is a scratch float4 buffer of width*height*4 floats.
+void launch_bilateral_denoise(const float* d_in, float* d_out, float* tmp,
+                              int width, int height, float range_sigma,
+                              cudaStream_t stream);
+
 }  // namespace buddhabrot

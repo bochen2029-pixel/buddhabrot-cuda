@@ -1,6 +1,20 @@
 // OptiX AI denoiser wrapper. NVIDIA OptiX 7+ uses runtime dispatch through a
 // function table; we don't link against optix.lib directly — we load the
 // driver at startup via optixInit() (provided by optix_stubs.h).
+//
+// Tiling: OptiX's internal denoiser tensor is capped at 2^32 elements. A
+// float4 image at >=~33 MP (8K = 33.2 MP) overflows that limit and
+// optixDenoiserComputeMemoryResources / optixDenoiserSetup fail with
+// OPTIX_ERROR_INTERNAL_ERROR (7001). The fix is to size the denoiser state
+// and scratch for a TILE and invoke per-tile via the SDK's
+// optixUtilDenoiserInvokeTiled helper (optix_denoiser_tiling.h), which splits
+// the full image into overlapping tiles and reuses the scratch buffer across
+// them. The denoiser object itself is image-size-independent; only its state
+// and scratch must be tile-sized.
+//
+// Phase-4 (temporal mode) note: the previousOutput layer plumbing for
+// temporal accumulation is also routed through the tiling helper, which
+// splits it identically. See EFFICIENCY_EVENTLOG.md.
 
 #include "denoiser.cuh"
 
@@ -25,7 +39,15 @@ CUdeviceptr        g_scratch   = 0;
 size_t             g_state_size   = 0;
 size_t             g_scratch_size = 0;
 
-int                g_w = 0, g_h = 0;
+// Tile dimensions used for state/scratch sizing and the tiled invoke. 2048
+// keeps a float4 tile at 2048*2048*16 = 64 MB — comfortably under OptiX's
+// 2^32-element internal tensor limit (which bit us at 8K full-frame). The
+// overlap window is the SDK's recommended minimum for the HDR model.
+constexpr unsigned int kTileW = 2048;
+constexpr unsigned int kTileH = 2048;
+constexpr unsigned int kOverlap = 64;
+
+int                g_w = 0, g_h = 0;     // full image dims
 bool               g_ready = false;
 std::string        g_last_err;
 
@@ -58,6 +80,10 @@ void log_cb(unsigned int level, const char* tag, const char* msg, void*) {
     }                                                                   \
 } while (0)
 
+// Create (or recreate) the denoiser for the given FULL image size. State and
+// scratch are sized for the TILE (kTileW x kTileH), not the full image — this
+// is what avoids the 2^32-element tensor overflow at >=8K. The tiled invoke
+// helper reuses this single scratch allocation across every tile.
 bool create_denoiser_for_size(int w, int h) {
     if (!g_ctx) return false;
 
@@ -76,16 +102,22 @@ bool create_denoiser_for_size(int w, int h) {
     ORET(optixDenoiserCreate(g_ctx, OPTIX_DENOISER_MODEL_KIND_HDR, &options, &g_denoiser),
          "optixDenoiserCreate failed");
 
+    // Size state+scratch for the TILE. optixDenoiserComputeMemoryResources
+    // is the call that hit the 2^32 tensor limit when handed the full 8K
+    // image; passing the tile dims keeps it well under.
     OptixDenoiserSizes sizes;
-    ORET(optixDenoiserComputeMemoryResources(g_denoiser, w, h, &sizes),
+    ORET(optixDenoiserComputeMemoryResources(g_denoiser, kTileW, kTileH, &sizes),
          "optixDenoiserComputeMemoryResources failed");
 
     g_state_size   = sizes.stateSizeInBytes;
-    g_scratch_size = sizes.withoutOverlapScratchSizeInBytes;
+    // withOverlapScratch is required for the overlapping-tile invoke path
+    // (optixUtilDenoiserInvokeTiled uses overlap windows).
+    g_scratch_size = sizes.withOverlapScratchSizeInBytes;
     CRET(cudaMalloc(reinterpret_cast<void**>(&g_state),   g_state_size),   "alloc state");
     CRET(cudaMalloc(reinterpret_cast<void**>(&g_scratch), g_scratch_size), "alloc scratch");
 
-    ORET(optixDenoiserSetup(g_denoiser, g_stream, w, h,
+    // Setup at tile dimensions — the state is tile-shaped.
+    ORET(optixDenoiserSetup(g_denoiser, g_stream, kTileW, kTileH,
                             g_state, g_state_size,
                             g_scratch, g_scratch_size),
          "optixDenoiserSetup failed");
@@ -127,10 +159,10 @@ bool denoise(const void* d_input, void* d_output, cudaStream_t stream) {
 
     OptixImage2D in = {};
     in.data              = (CUdeviceptr)d_input;
-    in.width             = g_w;
-    in.height            = g_h;
+    in.width             = (unsigned int)g_w;
+    in.height            = (unsigned int)g_h;
     in.pixelStrideInBytes = sizeof(float) * 4;
-    in.rowStrideInBytes  = sizeof(float) * 4 * g_w;
+    in.rowStrideInBytes  = sizeof(float) * 4 * (size_t)g_w;
     in.format            = OPTIX_PIXEL_FORMAT_FLOAT4;
 
     OptixImage2D out = in;
@@ -148,17 +180,17 @@ bool denoise(const void* d_input, void* d_output, cudaStream_t stream) {
     params.hdrIntensity  = 0;
     params.hdrAverageColor = 0;
 
-    // Async on the caller's stream — the old per-frame cudaDeviceSynchronize
-    // here serialised the whole pipeline (and on the legacy default stream it
-    // stalled every other stream too). Stream ordering is all that's needed:
-    // the RGBA8 pack that consumes the output is enqueued on the same stream.
-    ORET(optixDenoiserInvoke(g_denoiser, (CUstream)stream, &params,
-                             g_state, g_state_size,
-                             &guide,
-                             &layer, 1u,
-                             0u, 0u,                     // input offset x/y
-                             g_scratch, g_scratch_size),
-         "optixDenoiserInvoke failed");
+    // Tiled invoke: splits the full image into kTileW x kTileH tiles with
+    // kOverlap overlap, calling optixDenoiserInvoke per tile and reusing the
+    // single scratch allocation. This is the fix for the >=8K tensor overflow
+    // — for small images (<= tile size) it degenerates to a single invoke.
+    ORET(optixUtilDenoiserInvokeTiled(g_denoiser, (CUstream)stream, &params,
+                                      g_state, g_state_size,
+                                      &guide,
+                                      &layer, 1u,
+                                      g_scratch, g_scratch_size,
+                                      kOverlap, kTileW, kTileH),
+         "optixUtilDenoiserInvokeTiled failed");
     return true;
 }
 

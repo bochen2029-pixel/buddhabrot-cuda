@@ -1,7 +1,11 @@
 #pragma once
-// OptiX AI denoiser wrapper. Single-frame, HDR (FLOAT4) input/output, no
-// albedo/normal/flow guides, no temporal carry-over, no tiling. The minimum
-// viable wrapper for "feed me a noisy float4 image, return a denoised one".
+// OptiX AI denoiser wrapper. HDR (FLOAT4) input/output, no albedo/normal/flow
+// guides. Tiled invocation: the full image is split into 2048^2 overlapping
+// tiles and denoised one tile at a time reusing a single scratch buffer.
+// This is what makes the denoiser work at >=8K (33 MP) — OptiX's internal
+// tensor is capped at 2^32 elements, which the previous single-shot invoke
+// overflowed, silently disabling the denoiser on every large render. For
+// images <= tile size the tiled path degenerates to a single invoke.
 //
 // Lifecycle: init() once, denoise() per frame, shutdown() at exit.
 

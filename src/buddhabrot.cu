@@ -874,6 +874,49 @@ __global__ void k_float4_to_rgba8(
     out[i] = r | (g << 8) | (b << 16) | (255u << 24);
 }
 
+// ---------------- bilateral fallback denoise ----------------
+//
+// Edge-aware separable smoothing used when the OptiX denoiser is unavailable
+// (no OptiX, old driver, or >=8K before the tiling fix). Operates on the
+// tonemapped float4 in-place-ish (input -> output), edge-stopping on
+// luminance so it smooths noise in flat regions without blurring filaments.
+// Radius 2 (5-tap), two passes (H then V). Cheap: ~10 reads/pixel/pass.
+
+// One separable pass. dir = (dx, dy). Reads `in`, writes `out`.
+__global__ void k_bilateral_pass(
+    const float* __restrict__ in, float* __restrict__ out,
+    int W, int H, int dx, int dy, float range_sigma
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+
+    const float inv_2s2 = 1.0f / (2.0f * range_sigma * range_sigma);
+    size_t i = ((size_t)y * W + x) * 4;
+    float cr = in[i], cg = in[i + 1], cb = in[i + 2];
+    float cl = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+
+    float wr = cr, wg = cg, wb = cb, wsum = 1.0f;   // center tap weight 1
+    #pragma unroll
+    for (int t = -2; t <= 2; t++) {
+        if (t == 0) continue;
+        int xx = x + dx * t;
+        int yy = y + dy * t;
+        if (xx < 0 || xx >= W || yy < 0 || yy >= H) continue;
+        size_t j = ((size_t)yy * W + xx) * 4;
+        float nr = in[j], ng = in[j + 1], nb = in[j + 2];
+        float nl = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb;
+        float dl = nl - cl;
+        float w = __expf(-(dl * dl) * inv_2s2);
+        wr += nr * w; wg += ng * w; wb += nb * w; wsum += w;
+    }
+    float inv = 1.0f / wsum;
+    out[i]     = wr * inv;
+    out[i + 1] = wg * inv;
+    out[i + 2] = wb * inv;
+    out[i + 3] = 1.0f;
+}
+
 __global__ void k_halve_u32(unsigned int* p, long long n) {
     long long i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) p[i] >>= 1;
@@ -1078,6 +1121,18 @@ void launch_float4_to_rgba8(const float* d_in, unsigned int* d_out_rgba8,
     dim3 block(16, 16);
     dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
     k_float4_to_rgba8<<<grid, block, 0, stream>>>(d_in, d_out_rgba8, width, height);
+}
+
+// Bilateral fallback denoise: H then V pass over the tonemapped float4.
+// d_in and d_out may alias d_denoised_ <-> d_tonemap_; the two-pass ping-pong
+// uses `tmp` as the intermediate. range_sigma is in tonemapped [0,1] units.
+void launch_bilateral_denoise(const float* d_in, float* d_out, float* tmp,
+                              int width, int height, float range_sigma,
+                              cudaStream_t stream) {
+    dim3 block(16, 16);
+    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    k_bilateral_pass<<<grid, block, 0, stream>>>(d_in, tmp, width, height, 1, 0, range_sigma);
+    k_bilateral_pass<<<grid, block, 0, stream>>>(tmp, d_out, width, height, 0, 1, range_sigma);
 }
 
 }  // namespace buddhabrot

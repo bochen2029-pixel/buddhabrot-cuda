@@ -175,6 +175,7 @@ bool Renderer::create_hist_resources(int w, int h) {
 
     cudaMalloc(reinterpret_cast<void**>(&d_tonemap_),  (size_t)w * h * sizeof(float) * 4);
     cudaMalloc(reinterpret_cast<void**>(&d_denoised_), (size_t)w * h * sizeof(float) * 4);
+    cudaMalloc(reinterpret_cast<void**>(&d_bilat_tmp_),(size_t)w * h * sizeof(float) * 4);
     cudaMalloc(reinterpret_cast<void**>(&d_rgba8_),    (size_t)w * h * sizeof(unsigned int));
     cudaMalloc(reinterpret_cast<void**>(&d_eq_bins_),  3 * buddhabrot::kEqBins * sizeof(unsigned int));
     cudaMalloc(reinterpret_cast<void**>(&d_eq_cdf_),   3 * buddhabrot::kEqBins * sizeof(float));
@@ -216,6 +217,7 @@ void Renderer::destroy_hist_resources() {
     if (d_hist_)     { buddhabrot::free_hist(d_hist_); d_hist_ = nullptr; }
     if (d_tonemap_)  { cudaFree(d_tonemap_);  d_tonemap_ = nullptr; }
     if (d_denoised_) { cudaFree(d_denoised_); d_denoised_ = nullptr; }
+    if (d_bilat_tmp_){ cudaFree(d_bilat_tmp_); d_bilat_tmp_ = nullptr; }
     if (d_rgba8_)    { cudaFree(d_rgba8_);    d_rgba8_ = nullptr; }
     if (d_eq_bins_)  { cudaFree(d_eq_bins_);  d_eq_bins_ = nullptr; }
     if (d_eq_cdf_)   { cudaFree(d_eq_cdf_);   d_eq_cdf_ = nullptr; }
@@ -623,6 +625,16 @@ void Renderer::run_display_chain(App& app, double zoom, bool fresh_stats) {
         }
     }
 #endif
+    // Fallback: if the operator asked for denoising but OptiX is unavailable
+    // (no SDK, old driver, or any runtime failure), apply the cheap bilateral
+    // pass so the noise floor is still suppressed. Defense-in-depth — no
+    // future render should be silently raw when the operator expects denoise.
+    if (denoise_enabled_ && display_floats == d_tonemap_) {
+        buddhabrot::launch_bilateral_denoise(d_tonemap_, d_denoised_, d_bilat_tmp_,
+                                             hist_w_, hist_h_, 0.08f,
+                                             stream_display_);
+        display_floats = d_denoised_;
+    }
 
     buddhabrot::launch_float4_to_rgba8(display_floats, d_rgba8_, hist_w_, hist_h_,
                                        stream_display_);
