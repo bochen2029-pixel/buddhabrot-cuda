@@ -515,12 +515,21 @@ __global__ void __launch_bounds__(256) k_sample(SampleDev p) {
         }
 
         // Crossing support: feed the b estimate and the miner's seed ring.
+        // The ring is cell-stratified: a crossing pushes into the stratum for
+        // its c-space cell, evicting the oldest entry there (FIFO). This keeps
+        // crossings spread across distinct c-space regions so the miner
+        // explores more distinct families instead of re-walking one cluster.
         if (strict > 0) {
             if (p.mh_stats)
                 atomicAdd(&s_sum_hw, (unsigned long long)strict * w);
             if (p.ring && p.ring_meta) {
-                unsigned int slot_i = atomicAdd(&p.ring_meta[0], 1u)
-                                    % (unsigned int)buddhabrot::kRingSize;
+                atomicAdd(&p.ring_meta[0], 1u);   // global count (empty check)
+                unsigned int stratum = (cell >= 0)
+                    ? (unsigned int)cell % (unsigned int)buddhabrot::kRingStrata
+                    : 0u;
+                unsigned int cur = atomicAdd(&p.ring_meta[1 + stratum], 1u)
+                                 % (unsigned int)buddhabrot::kRingPerStratum;
+                size_t slot_i = (size_t)stratum * buddhabrot::kRingPerStratum + cur;
                 p.ring[slot_i] = make_double2(cre, cim);
             }
         }
@@ -578,9 +587,11 @@ __global__ void __launch_bounds__(256) k_mh(MhDev p) {
         if (state == 0u) state = 1u;
     }
 
-    const unsigned int ring_count =
-        min(p.ring_meta[0], (unsigned int)buddhabrot::kRingSize);
-    if (ring_count == 0) { p.chains[tid].rng = state; return; }
+    // Cell-stratified ring read (Phase 5): pick a random non-empty stratum,
+    // then a random entry within it. This spreads miner respawns across
+    // distinct c-space regions (the strata are keyed by cell), so the chain
+    // explores more crossing families instead of re-walking one cluster.
+    if (p.ring_meta[0] == 0u) { p.chains[tid].rng = state; return; }
 
     const float sigma_cap = (float)p.base.view.half_h;
 
@@ -589,8 +600,19 @@ __global__ void __launch_bounds__(256) k_mh(MhDev p) {
         bool respawn = (st.epoch != p.epoch) || (st.energy <= 0.0f)
                     || (u01(state) < 0.05f);
         if (respawn) {
-            unsigned int j = xorshift32(state) % ring_count;
-            double2 c = p.ring[j];
+            // Try a few strata to find a non-empty one; fall back to mutating
+            // the current state if the ring is still sparse (early frames).
+            double2 c = make_double2(st.cx, st.cy);
+            for (int tries = 0; tries < 4; tries++) {
+                unsigned int stratum = xorshift32(state)
+                                     % (unsigned int)buddhabrot::kRingStrata;
+                unsigned int cur = p.ring_meta[1 + stratum];
+                if (cur == 0u) continue;
+                unsigned int n = min(cur, (unsigned int)buddhabrot::kRingPerStratum);
+                unsigned int k = xorshift32(state) % n;
+                c = p.ring[(size_t)stratum * buddhabrot::kRingPerStratum + k];
+                break;
+            }
             pcx = c.x; pcy = c.y;
         } else {
             // Log-uniform mutation radius spanning 8 decades below the
@@ -1060,9 +1082,12 @@ double2* alloc_ring() {
 void free_ring(double2* p) { if (p) cudaFree(p); }
 
 unsigned int* alloc_ring_meta() {
+    // [0]            = global monotone count of crossings ever pushed (for the
+    //                   "is the ring empty" check; not a write cursor).
+    // [1..kRingStrata] = per-stratum write cursor (mod kRingPerStratum).
     unsigned int* p = nullptr;
-    CK(cudaMalloc(&p, sizeof(unsigned int) * 2));
-    CK(cudaMemset(p, 0, sizeof(unsigned int) * 2));
+    CK(cudaMalloc(&p, sizeof(unsigned int) * (kRingStrata + 1)));
+    CK(cudaMemset(p, 0, sizeof(unsigned int) * (kRingStrata + 1)));
     return p;
 }
 void free_ring_meta(unsigned int* p) { if (p) cudaFree(p); }

@@ -136,7 +136,9 @@ void launch_sample(const SampleParams& p);
 // where each discovery costs thousands of iterations. Asymptotically
 // unbiased (exactly so as sigma -> 0); the mixture stream remains the exact
 // backbone.
-constexpr int kRingSize  = 4096;
+constexpr int kRingSize   = 4096;
+constexpr int kRingStrata = 64;                              // c-space stratification
+constexpr int kRingPerStratum = kRingSize / kRingStrata;     // 64 crossings per stratum
 constexpr int kMhChains  = 1 << 17;
 
 struct MhChain {

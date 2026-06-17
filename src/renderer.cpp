@@ -474,7 +474,9 @@ void Renderer::handle_view_change(const App& app) {
     // Miner state is per-view: new epoch (chains respawn lazily), empty ring,
     // fresh b estimate.
     view_epoch_++;
-    cudaMemsetAsync(d_ring_meta_, 0, 2 * sizeof(unsigned int), stream_compute_);
+    cudaMemsetAsync(d_ring_meta_, 0,
+                    (buddhabrot::kRingStrata + 1) * sizeof(unsigned int),
+                    stream_compute_);
     cudaMemsetAsync(d_mh_stats_, 0, 2 * sizeof(unsigned long long), stream_compute_);
     b_estimate_ = 0.0f;
     mh_share_ = 0.0f;
